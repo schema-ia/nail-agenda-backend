@@ -3,6 +3,9 @@ const admin = require('firebase-admin');
 const {createHash} = require('node:crypto');
 const {getFirestore, Timestamp, FieldValue} = require('firebase-admin/firestore');
 
+const {normalizePhone, eligibility, notificationId, reminderTime, OUTBOX} = require('./whatsapp-policy');
+const {pilotRef, enqueue} = require('./whatsapp-outbox');
+
 if (admin.apps.length === 0) admin.initializeApp();
 
 const unavailable = 'Horário indisponível para esta profissional. Escolha outro horário.';
@@ -26,12 +29,6 @@ function timestamp(milliseconds) {
   }
 }
 
-function normalizeWhatsApp(value) {
-  const digits = typeof value === 'string' ? value.replace(/\D/g, '') : '';
-  if (digits.length === 10 || digits.length === 11) return '55' + digits;
-  return /^55\d{10,11}$/.test(digits) ? digits : '';
-}
-
 exports.reserveAppointment = functions.region('southamerica-east1').https.onCall(async (data, context) => {
   const empresaId = context.auth?.uid;
   if (!empresaId) {
@@ -41,7 +38,7 @@ exports.reserveAppointment = functions.region('southamerica-east1').https.onCall
   const {rowKey, reschedule, customerId, profissionalId, servicoId, title, total, durationMinutes} = booking;
   const newCustomer = booking.newCustomer;
   const name = typeof newCustomer?.name === 'string' ? newCustomer.name.trim().replace(/\s+/g, ' ') : '';
-  const whatsapp = normalizeWhatsApp(newCustomer?.whatsapp);
+  const whatsapp = normalizePhone(newCustomer?.whatsapp);
   const reply = (result) => data?.responseVersion === 2 ? result : (result.message ?? '');
   if (![rowKey, profissionalId, servicoId].every(documentId)
       || (newCustomer == null ? !documentId(customerId) : customerId !== '')
@@ -51,8 +48,8 @@ exports.reserveAppointment = functions.region('southamerica-east1').https.onCall
     throw invalid('Confira a cliente, o serviço, a profissional, a duração e o valor.');
   }
   if (newCustomer != null &&
-      (name.split(' ').filter((part) => /\p{L}/u.test(part)).length < 2 || !whatsapp)) {
-    throw invalid('Informe o nome completo e um WhatsApp com DDD.');
+      (name.split(' ').filter((part) => /\p{L}/u.test(part)).length < 2)) {
+    throw invalid('Informe o nome completo da cliente.');
   }
   const start = timestamp(booking.start);
   const end = timestamp(Math.max(booking.end, booking.start + durationMinutes * 60000));
@@ -72,12 +69,14 @@ exports.reserveAppointment = functions.region('southamerica-east1').https.onCall
   // A deterministic document gives concurrent requests for the same phone
   // a shared transaction read even when they reserve different professionals.
   const newCustomerId = newCustomer == null ? null : 'customer_' + createHash('sha256')
-    .update(JSON.stringify([empresaId, whatsapp])).digest('hex');
+    .update(JSON.stringify([empresaId, whatsapp || rowKey])).digest('hex');
   const newCustomerRef = newCustomerId == null ? null : customers.doc(newCustomerId);
 
   try {
-    return await db.runTransaction(async (transaction) => {
-      const salonRecord = await transaction.get(salon);
+    const result = await db.runTransaction(async (transaction) => {
+      const [salonRecord, pilot] = await Promise.all([
+        transaction.get(salon), transaction.get(pilotRef(db)),
+      ]);
       if (salonRecord.get('proprietariaUid') !== empresaId) {
         throw new functions.https.HttpsError('permission-denied', 'Salão indisponível para esta conta.');
       }
@@ -86,7 +85,8 @@ exports.reserveAppointment = functions.region('southamerica-east1').https.onCall
       let before;
       if (reschedule) {
         const existing = await transaction.get(sameSalon('appointment', rowKey));
-        if (existing.size !== 1 || existing.docs[0].get('paymentDate') != null) {
+        if (existing.size !== 1 || existing.docs[0].get('paymentDate') != null
+            || existing.docs[0].get('status') !== 'Marcado') {
           throw new functions.https.HttpsError('failed-precondition', 'Este atendimento não pode mais ser reagendado.');
         }
         reference = existing.docs[0].ref;
@@ -130,10 +130,12 @@ exports.reserveAppointment = functions.region('southamerica-east1').https.onCall
       }
       let bookingCustomerId = customerId;
       let customerName;
+      let linkedCustomer;
       if (newCustomerRef) {
         const phoneDocument = await transaction.get(newCustomerRef);
-        const existingCustomers = await transaction.get(customers.where('empresaId', '==', empresaId));
-        const match = existingCustomers.docs.find((entry) => normalizeWhatsApp(entry.get('whatsapp')) === whatsapp);
+        const existingCustomers = whatsapp
+          ? await transaction.get(customers.where('empresaId', '==', empresaId)) : null;
+        const match = existingCustomers?.docs.find((entry) => normalizePhone(entry.get('whatsapp')) === whatsapp);
         if (match) {
           return reply({
             code: 'duplicate',
@@ -149,12 +151,20 @@ exports.reserveAppointment = functions.region('southamerica-east1').https.onCall
         }
         bookingCustomerId = newCustomerId;
         customerName = name;
+        linkedCustomer = {rowKey: newCustomerId, empresaId, ownerId: empresaId, name, whatsapp};
+        if (newCustomer.whatsappConsent === true && whatsapp) {
+          Object.assign(linkedCustomer, {
+            whatsappConsent: true, whatsappConsentAt: Timestamp.now(),
+            whatsappConsentSource: 'appointmentForm', whatsappConsentPhone: whatsapp,
+          });
+        }
       } else {
         const existingCustomers = await transaction.get(sameSalon('customer', customerId));
         if (existingCustomers.size !== 1) {
           throw invalid('Selecione uma cliente deste salão.');
         }
-        customerName = existingCustomers.docs[0].get('name');
+        linkedCustomer = existingCustomers.docs[0].data();
+        customerName = linkedCustomer.name;
       }
       const serviceName = services.docs[0].get('name');
       const changes = {
@@ -163,17 +173,51 @@ exports.reserveAppointment = functions.region('southamerica-east1').https.onCall
         start, end, durationMinutes, total, returnDate,
         serviceSnapshot: before?.servicoId === servicoId ? (before.serviceSnapshot || serviceName) : serviceName,
       };
-      if (newCustomerRef) {
-        transaction.create(newCustomerRef, {rowKey: newCustomerId, empresaId, ownerId: empresaId, name, whatsapp});
+      const jobs = [];
+      const scheduleChanged = !before || !before.start?.isEqual(start) || !before.end?.isEqual(end)
+        || before.customerId !== bookingCustomerId || before.servicoId !== servicoId
+        || before.profissionalId !== profissionalId;
+      if (scheduleChanged) {
+        const config = pilot.data();
+        const version = (before?.whatsappVersion ?? 0) + 1;
+        const state = eligibility(config, empresaId, linkedCustomer, null, bookingCustomerId);
+        Object.assign(changes, {
+          whatsappVersion: version,
+          whatsappConfirmation: state === 'pending' ? 'awaiting' : '',
+          whatsappInitialStatus: state === 'disabled' ? '' : state,
+          whatsappReminderStatus: '',
+        });
+        const now = Date.now();
+        if (state === 'pending' && start.toMillis() > now) {
+          const reminder = config.remindersEnabled === true
+            ? reminderTime(start.toMillis(), now, config.reminderMinutes) : null;
+          for (const [kind, millis] of [['initial', now], ['reminder', reminder]]) {
+            if (millis == null) continue;
+            const id = notificationId(empresaId, reference.id, version, kind);
+            const ref = db.collection(OUTBOX).doc(id);
+            const dueAt = Timestamp.fromMillis(millis);
+            jobs.push({ref, dueAt});
+            transaction.create(ref, {
+              kind, dueAt, version, empresaId, appointmentId: reference.id,
+              customerId: bookingCustomerId, phone: normalizePhone(linkedCustomer.whatsapp),
+              service: serviceName, professional: changes.profissionalNome, state: 'pending',
+            });
+          }
+          if (reminder != null) changes.whatsappReminderStatus = 'pending';
+        }
       }
+      if (newCustomerRef) transaction.create(newCustomerRef, linkedCustomer);
       for (const lock of locks) transaction.set(lock, {updatedAt: FieldValue.serverTimestamp()});
       if (reschedule) {
         transaction.update(reference, changes);
       } else {
         transaction.create(reference, {...changes, rowKey, empresaId, ownerId: empresaId, status: 'Marcado', returnStatus: 'Pendente'});
       }
-      return reply({code: 'saved', rowKey});
+      return {response: reply({code: 'saved', rowKey}), jobs};
     });
+    if (!result?.jobs) return result;
+    await Promise.allSettled(result.jobs.map(({ref, dueAt}) => enqueue(ref, dueAt)));
+    return result.response;
   } catch (error) {
     if (error.code === 9) {
       functions.logger.error('Falha de pré-condição do Firestore em reserveAppointment', error.message);

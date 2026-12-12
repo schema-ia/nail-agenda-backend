@@ -1,0 +1,21 @@
+{
+  "name": "nail_agenda_confirmacao",
+  "language": "pt_BR",
+  "category": "UTILITY",
+  "components": [
+    {
+      "type": "BODY",
+      "text": "Olá, {{1}}. Seu atendimento no salão {{2}} foi agendado. Serviço: {{3}}. Profissional: {{4}}. Data: {{5}} às {{6}}. Confirme sua presença ou solicite uma remarcação pelos botões abaixo.",
+      "example": {
+        "body_text": [["Ana", "Salão Fictício", "Manicure", "Bia", "15/12/2026", "14:30"]]
+      }
+    },
+    {
+      "type": "BUTTONS",
+      "buttons": [
+        {"type": "QUICK_REPLY", "text": "Confirmar presença"},
+        {"type": "QUICK_REPLY", "text": "Preciso remarcar"}
+      ]
+    }
+  ]
+}
