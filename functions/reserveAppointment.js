@@ -12,6 +12,50 @@ const unavailable = 'Horário indisponível para esta profissional. Escolha outr
 const inactive = new Set(['Cancelado', 'Falta']);
 const invalid = (message) => new functions.https.HttpsError('invalid-argument', message);
 
+const outsideWorkHours = 'Este intervalo está fora do horário de trabalho da profissional. Escolha outro horário.';
+const salonClock = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', second: '2-digit',
+  fractionalSecondDigits: 3, hourCycle: 'h23',
+});
+
+function salonTime(milliseconds) {
+  const parts = Object.fromEntries(salonClock.formatToParts(milliseconds)
+    .map(({type, value}) => [type, value]));
+  return {
+    date: `${parts.year}-${parts.month}-${parts.day}`,
+    minute: Number(parts.hour) * 60 + Number(parts.minute)
+      + (Number(parts.second) * 1000 + Number(parts.fractionalSecond)) / 60000,
+  };
+}
+
+function scheduleEntry(entries, key) {
+  return Array.isArray(entries)
+    ? entries.find((entry) => typeof entry === 'string' && entry.startsWith(`${key}|`))
+    : undefined;
+}
+
+function withinWorkHours(professional, startMillis, endMillis) {
+  const start = salonTime(startMillis);
+  const exception = scheduleEntry(professional.workExceptions, start.date);
+  if (!exception && professional.workWeekConfigured !== true) return true;
+
+  const weekday = new Date(`${start.date}T00:00:00Z`).getUTCDay() || 7;
+  const entry = exception ?? scheduleEntry(professional.workWeek, weekday);
+  // The end is exclusive. Finishing at midnight is allowed for a range ending at 24:00.
+  const last = salonTime(endMillis - 1);
+  if (!entry || last.date !== start.date) return false;
+  const ranges = [];
+  for (const range of entry.split('|').slice(1)) {
+    if (!/^\d{1,4}:\d{1,4}$/.test(range)) continue;
+    const [from, until] = range.split(':').map(Number);
+    if (from >= until || until > 1440) continue;
+    if (ranges.at(-1)?.[1] === from) ranges.at(-1)[1] = until;
+    else ranges.push([from, until]);
+  }
+  return ranges.some(([from, until]) => from <= start.minute && last.minute < until);
+}
+
 function documentId(value) {
   return typeof value === 'string' && value.trim().length > 0
     && Buffer.byteLength(value) <= 1500 && !value.includes('/')
@@ -128,6 +172,15 @@ exports.reserveAppointment = functions.region('southamerica-east1').https.onCall
       if ([professionals, services].some((rows) => rows.size !== 1)) {
         throw invalid('Selecione a cliente, o serviço e a profissional deste salão.');
       }
+      const professional = professionals.docs[0].data();
+      if (start.toMillis() <= Date.now()) {
+        return reply({code: 'unavailable', message: 'Este horário já passou. Escolha outro horário.'});
+      }
+      // The professional snapshot is read in the reservation transaction, so a
+      // concurrent schedule edit invalidates this read before the write commits.
+      if (!withinWorkHours(professional, start.toMillis(), end.toMillis())) {
+        return reply({code: 'unavailable', message: outsideWorkHours});
+      }
       let bookingCustomerId = customerId;
       let customerName;
       let linkedCustomer;
@@ -169,7 +222,7 @@ exports.reserveAppointment = functions.region('southamerica-east1').https.onCall
       const serviceName = services.docs[0].get('name');
       const changes = {
         title, customer: customerName, customerId: bookingCustomerId,
-        profissionalId, profissionalNome: professionals.docs[0].get('nome'), servicoId,
+        profissionalId, profissionalNome: professional.nome, servicoId,
         start, end, durationMinutes, total, returnDate,
         serviceSnapshot: before?.servicoId === servicoId ? (before.serviceSnapshot || serviceName) : serviceName,
       };
@@ -180,7 +233,8 @@ exports.reserveAppointment = functions.region('southamerica-east1').https.onCall
       if (scheduleChanged) {
         const config = pilot.data();
         const version = (before?.whatsappVersion ?? 0) + 1;
-        const state = eligibility(config, empresaId, linkedCustomer, null, bookingCustomerId);
+        const state = config?.consumedBy && config.singleSend !== false
+          ? 'disabled' : eligibility(config, empresaId, linkedCustomer, null, bookingCustomerId);
         Object.assign(changes, {
           whatsappVersion: version,
           whatsappConfirmation: state === 'pending' ? 'awaiting' : '',

@@ -52,7 +52,7 @@ test('reservation, queue, Graph and webhook with fictional tenants', {
   const appointment = (id) => db.doc('appointment/' + id);
   const settings = db.doc('whatsappConfig/pilot');
   const config = {active: true, empresaId: prefix, recipient: phone, phoneNumberId: '101',
-    graphVersion: 'v27.0', remindersEnabled: true, reminderMinutes: 5};
+    graphVersion: 'v27.0', singleSend: false, remindersEnabled: true, reminderMinutes: 5};
   await Promise.all([
     settings.set(config),
     db.doc('empresa/' + prefix).set({proprietariaUid: prefix, nome: 'Salão Exemplo'}),

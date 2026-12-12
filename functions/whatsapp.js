@@ -2,9 +2,8 @@ const {getFirestore, Timestamp} = require('firebase-admin/firestore');
 const {defineSecret} = require('firebase-functions/params');
 const {onTaskDispatched} = require('firebase-functions/v2/tasks');
 const {onRequest} = require('firebase-functions/v2/https');
-const {onSchedule} = require('firebase-functions/v2/scheduler');
 const {REGION, OUTBOX, eligibility, normalizePhone, isCurrent, validSignature, templatePayload} = require('./whatsapp-policy');
-const {pilotRef, recover} = require('./whatsapp-outbox');
+const {pilotRef} = require('./whatsapp-outbox');
 
 const token = defineSecret('WHATSAPP_ACCESS_TOKEN');
 const appSecret = defineSecret('WHATSAPP_APP_SECRET');
@@ -51,10 +50,18 @@ async function claim(ref) {
       if (current) tx.update(ctx.appointmentRef, {[statusField(job)]: state});
       return null;
     }
+    if (ctx.config.singleSend !== false && (ctx.config.consumedBy || !ctx.config.customerId)) {
+      tx.update(ref, {state: 'disabled'});
+      tx.update(ctx.appointmentRef, {[statusField(job)]: 'disabled'});
+      return null;
+    }
     if (!/^\d+$/.test(ctx.config.phoneNumberId ?? '') || !/^v\d+\.0$/.test(ctx.config.graphVersion ?? '')) {
       tx.update(ref, {state: 'failed'});
       tx.update(ctx.appointmentRef, {[statusField(job)]: 'failed'});
       return null;
+    }
+    if (ctx.config.singleSend !== false) {
+      tx.update(pilotRef(db()), {consumedBy: ref.id});
     }
     tx.update(ref, {state: 'sending', claimedAt: Timestamp.now(), sender: ctx.config.phoneNumberId});
     return {...ctx, job};
@@ -140,6 +147,9 @@ async function handleReply(message, sender) {
     if (!isCurrent(ctx.appointment, job) || eligibleContext(ctx, job) !== 'pending'
         || ctx.config.phoneNumberId !== sender || ctx.appointment.whatsappConfirmation !== 'awaiting') return;
     tx.update(ctx.appointmentRef, {whatsappConfirmation: match[2] === 'confirm' ? 'confirmed' : 'reschedule'});
+    if (match[2] === 'confirm' && ctx.config.singleSend !== false && ctx.config.consumedBy === match[1]) {
+      tx.update(pilotRef(db()), {active: false});
+    }
   });
 }
 
@@ -170,7 +180,3 @@ exports.whatsappWebhook = onRequest({region: REGION, invoker: 'public', secrets:
       return res.sendStatus(503);
     }
   });
-
-exports.recoverWhatsAppNotifications = onSchedule({
-  region: REGION, schedule: '15 3 * * *', timeZone: 'America/Sao_Paulo',
-}, recover);

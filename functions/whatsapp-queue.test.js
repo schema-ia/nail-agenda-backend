@@ -92,8 +92,22 @@ test('saved booking queues only its initial confirmation', {
   assert.equal((await second.ref.get()).get('state'), 'queued');
   assert.equal(requestLog.at(-1), second.id);
 
+  const dateKey = (value) => new Intl.DateTimeFormat('sv-SE', {
+    timeZone: 'America/Sao_Paulo', dateStyle: 'short',
+  }).format(value);
+  const professional = db.doc('profissional/' + empresaId);
+  await professional.update({workExceptions: [dateKey(start + 2 * DAY) + '|']});
+  const closed = make('closed', 2 * DAY, {customerId: customerRef.id});
+  assert.equal((await book(closed)).code, 'unavailable');
+  assert.equal((await db.doc('appointment/' + closed.rowKey).get()).exists, false);
+  await professional.update({workExceptions: [dateKey(start + 2 * DAY) + '|0:1440']});
+  await db.doc('whatsappConfig/pilot').update({active: false});
+  assert.equal((await book(closed)).code, 'saved');
+  assert.equal((await getJobs(closed)).length, 0);
+  await db.doc('whatsappConfig/pilot').update({active: true});
+
   await customerRef.update({whatsappConsent: false, whatsappConsentAt: Timestamp.now()});
-  const noConsent = make('no-consent', 2 * DAY, {customerId: customerRef.id});
+  const noConsent = make('no-consent', 3 * DAY, {customerId: customerRef.id});
   assert.equal((await book(noConsent)).code, 'saved');
   assert.equal((await getJobs(noConsent)).length, 0);
   assert.equal((await db.doc('appointment/' + noConsent.rowKey).get()).get('whatsappInitialStatus'), 'noConsent');

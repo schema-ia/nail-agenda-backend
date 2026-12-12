@@ -1,0 +1,145 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedInAs(uid) {
+      return request.auth != null && request.auth.uid == uid;
+    }
+
+    // The salon document ID is the owner's Firebase Auth UID.
+    function ownsSalon(empresaId) {
+      return signedInAs(empresaId)
+        && getAfter(/databases/$(database)/documents/empresa/$(empresaId))
+            .data.proprietariaUid == request.auth.uid;
+    }
+
+    function canReadTenant() {
+      return signedInAs(resource.data.empresaId);
+    }
+
+    function canReadLegacyOrTenant() {
+      // Accept the old ownerId query and the new empresaId query.
+      return signedInAs(resource.data.ownerId) || canReadTenant();
+    }
+
+    function canCreateLegacy() {
+      // Existing builds still create records without empresaId.
+      return !('empresaId' in request.resource.data)
+        && signedInAs(request.resource.data.ownerId);
+    }
+
+    function matchingTenantOwner(data) {
+      return signedInAs(data.ownerId) && data.ownerId == data.empresaId;
+    }
+
+    function canCreateInTenant() {
+      return ownsSalon(request.resource.data.empresaId);
+    }
+
+    function canUpdateInTenant() {
+      return canReadTenant()
+        && request.resource.data.empresaId == resource.data.empresaId
+        && ownsSalon(resource.data.empresaId);
+    }
+
+    function nonempty(value) {
+      return value is string && value.size() > 0;
+    }
+
+    function validService(data) {
+      return nonempty(data.name)
+        && data.durationMinutes is int && data.durationMinutes > 0
+        && data.price is number && data.price >= 0;
+    }
+
+    function belongsToSalon(collection, id, empresaId) {
+      return nonempty(id)
+        && getAfter(/databases/$(database)/documents/$(collection)/$(id))
+            .data.empresaId == empresaId;
+    }
+
+    function validAppointment(data) {
+      return data.start is timestamp && data.end is timestamp && data.start < data.end
+        && data.durationMinutes is int && data.durationMinutes > 0
+        && data.total is number && data.total >= 0
+        && belongsToSalon('customer', data.customerId, data.empresaId)
+        && belongsToSalon('service', data.servicoId, data.empresaId)
+        && belongsToSalon('profissional', data.profissionalId, data.empresaId);
+    }
+
+    match /users/{uid} {
+      allow read, create, update, delete: if signedInAs(uid);
+    }
+
+    match /empresa/{id} {
+      allow get: if signedInAs(id);
+      allow list: if signedInAs(resource.data.proprietariaUid);
+      allow create: if signedInAs(id)
+        && request.resource.data.proprietariaUid == id
+        && nonempty(request.resource.data.nome);
+      allow update: if signedInAs(id)
+        && resource.data.proprietariaUid == id
+        && request.resource.data.proprietariaUid == id
+        && nonempty(request.resource.data.nome);
+    }
+
+    match /customer/{id} {
+      allow read: if canReadLegacyOrTenant();
+      allow create: if canCreateLegacy()
+        || (matchingTenantOwner(request.resource.data) && canCreateInTenant()
+        && request.resource.data.rowKey == id
+        && nonempty(request.resource.data.name));
+      allow update: if canUpdateInTenant()
+        && matchingTenantOwner(request.resource.data)
+        && request.resource.data.ownerId == resource.data.ownerId
+        && request.resource.data.rowKey == resource.data.rowKey
+        && nonempty(request.resource.data.name);
+    }
+
+    match /service/{id} {
+      allow read: if canReadLegacyOrTenant();
+      allow create: if canCreateLegacy()
+        || (matchingTenantOwner(request.resource.data) && canCreateInTenant()
+        && request.resource.data.rowKey == id
+        && validService(request.resource.data));
+      allow update: if canUpdateInTenant()
+        && matchingTenantOwner(request.resource.data)
+        && request.resource.data.ownerId == resource.data.ownerId
+        && request.resource.data.rowKey == resource.data.rowKey
+        && validService(request.resource.data);
+    }
+
+    match /profissional/{id} {
+      allow read: if canReadTenant();
+      allow create: if canCreateInTenant()
+        && request.resource.data.rowKey == id
+        && nonempty(request.resource.data.nome);
+      allow update: if canUpdateInTenant()
+        && request.resource.data.rowKey == resource.data.rowKey
+        && nonempty(request.resource.data.nome);
+    }
+
+    function protectedWhatsAppFields() {
+      return ['whatsappVersion', 'whatsappConfirmation', 'whatsappInitialStatus', 'whatsappReminderStatus'];
+    }
+
+    match /whatsappConfig/{id} {
+      allow read, write: if false;
+    }
+
+    match /whatsappOutbox/{id} {
+      allow read, write: if false;
+    }
+
+    match /appointment/{id} {
+      allow read: if canReadLegacyOrTenant();
+      allow create: if !request.resource.data.keys().hasAny(protectedWhatsAppFields())
+        && (canCreateLegacy()
+          || (matchingTenantOwner(request.resource.data) && canCreateInTenant()
+            && validAppointment(request.resource.data)));
+      allow update: if canUpdateInTenant()
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(protectedWhatsAppFields())
+        && matchingTenantOwner(request.resource.data)
+        && request.resource.data.ownerId == resource.data.ownerId && validAppointment(request.resource.data);
+    }
+  }
+}
