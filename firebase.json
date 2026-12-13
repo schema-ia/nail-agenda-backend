@@ -4,6 +4,6 @@
     "runtime": "nodejs22"
   },
   "firestore": {
-    "rules": "pilot/firestore.rules"
+    "rules": "firestore.rules"
   }
 }
