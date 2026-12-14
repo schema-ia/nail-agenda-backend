@@ -164,6 +164,26 @@ test('Retorno Inteligente e reservas com dados fictícios', async (t) => {
     assert.equal((await request('salon-a', 'DELETE')).status, 403);
   });
 
+  await t.test('rotina diária pagina somente projeções elegíveis', async () => {
+    const collection = db.collection('smartReturn');
+    const batch = db.batch();
+    for (let i = 0; i < 105; i++) {
+      batch.set(collection.doc(`eligible-${i}`), {
+        empresaId: 'salon-b', state: 'booked', listed: false, dueDay: salonDay(now) - 1,
+        nextProcessAt: now - 30000, contactedAt: null, snoozeDay: null,
+      });
+    }
+    batch.set(collection.doc('not-yet-eligible'), {
+      empresaId: 'salon-b', state: 'booked', listed: false, dueDay: salonDay(now) - 1,
+      nextProcessAt: now + DAY,
+    });
+    await batch.commit();
+    await functions.processarRetornosDiarios.run({});
+    assert.equal((await collection.where('empresaId', '==', 'salon-b')
+      .where('state', '==', 'pending').get()).size, 105);
+    assert.equal((await collection.doc('not-yet-eligible').get()).get('state'), 'booked');
+  });
+
   await t.test('horários de trabalho, concorrência e repetição da reserva', async () => {
     const start = now + 35 * DAY;
     assert.equal((await reserve('closed-time', 'camila', 'lashes', 'closed', start)).code, 'unavailable');

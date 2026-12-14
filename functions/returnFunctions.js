@@ -7,7 +7,7 @@ const {
   controls, idValid, keyFor, pairOf, planAppointmentChange, reconcile, planReturn,
   sameSalon, forPages, salonDay,
 } = require('./smartReturns');
-const {interval} = require('./returnState');
+const {interval, returnVisibility} = require('./returnState');
 
 if (!admin.apps.length) admin.initializeApp();
 const region = 'southamerica-east1';
@@ -152,19 +152,11 @@ exports.processarRetornosDiarios = onSchedule({
       const current = await tx.get(row.ref);
       const value = current.data();
       if (!value?.nextProcessAt || value.nextProcessAt > now) return;
-      if (value.state === 'booked') {
-        const save = await planReturn(db, tx, pairOf(value), {previousSnapshot: current, now});
-        save();
-      } else {
-        // Expiry changes visibility only. Reservation and outcome writers use the same document.
-        const endContact = (value.contactedAt ?? 0) + 7 * 86400000;
-        const contacted = endContact > now;
-        tx.update(row.ref, {
-          listed: true, state: contacted ? 'contacted' : 'pending',
-          displayDay: contacted ? salonDay(value.contactedAt) : value.dueDay,
-          nextProcessAt: contacted ? endContact : null,
-        });
-      }
+      // A booking stores the latest future start. After that instant there can
+      // be no future booking left unless a reservation changed this document.
+      tx.update(row.ref, returnVisibility(
+        value.dueDay, value.snoozeDay, value.contactedAt, null, now,
+      ));
     });
   });
 });
