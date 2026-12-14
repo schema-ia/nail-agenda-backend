@@ -99,8 +99,8 @@ async function reserve(id, customerId, professionalId, start) {
 
 after(async () => admin.app().delete());
 
-test('Retorno Inteligente com duas funções e gravações do aplicativo', async (t) => {
-  assert.deepEqual(Object.keys(functions).sort(), ['processarRetornosDiarios', 'reserveAppointment']);
+test('Retorno Inteligente e reservas com gravações do aplicativo', async (t) => {
+  assert.deepEqual(Object.keys(functions).sort(), ['criarAssinatura', 'processarRetornosDiarios', 'reserveAppointment', 'webhookMercadoPago']);
   const batch = db.batch();
   for (const uid of [company, 'salon-b']) batch.set(doc(`empresa/${uid}`), {proprietariaUid: uid});
   for (const id of ['camila', 'bia', 'clara', 'diana', 'rival']) {

@@ -228,6 +228,25 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // Test billing never writes to the production company documents.
+    match /mercadoPagoTestAccess/{id} {
+      allow get: if signedInAs(id)
+        && get(/databases/$(database)/documents/empresa/$(id)).data.proprietariaUid == id;
+      allow list, write: if false;
+    }
+
+    match /mercadoPagoTestTenants/{path=**} {
+      allow read, write: if false;
+    }
+
+    match /mercadoPagoTestAttempts/{path=**} {
+      allow read, write: if false;
+    }
+
+    match /mercadoPagoTestPayments/{path=**} {
+      allow read, write: if false;
+    }
+
     function validOutcome(before, after, id) {
       let fields = after.diff(before).affectedKeys();
       return before.get('paymentDate', null) == null
