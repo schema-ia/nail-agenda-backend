@@ -4,7 +4,7 @@ const clock = new Intl.DateTimeFormat('en-CA', {
 const dayMs = 86400000;
 const interval = (service) => service?.active !== false && validInterval(service?.returnIntervalDays)
   ? service.returnIntervalDays : 0;
-const validInterval = (value) => Number.isInteger(value) && value > 0 && value <= 36500;
+const validInterval = (value) => Number.isSafeInteger(value) && value > 0;
 
 function salonDay(ms) {
   const parts = Object.fromEntries(clock.formatToParts(ms).map(({type, value}) => [type, value]));

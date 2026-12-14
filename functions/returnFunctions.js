@@ -77,7 +77,7 @@ exports.updateSmartReturn = onCall(options, async (request) => {
     }
     const now = Date.now();
     if (action === 'snooze' && (!Number.isInteger(snoozeDay) ||
-        snoozeDay <= salonDay(now) || snoozeDay > salonDay(now) + 36500)) {
+        snoozeDay <= salonDay(now))) {
       throw invalid('Escolha uma data futura para o retorno.');
     }
     const save = await planReturn(db, tx, pair, {
