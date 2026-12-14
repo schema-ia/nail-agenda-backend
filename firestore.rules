@@ -54,7 +54,7 @@ service cloud.firestore {
 
     function validReturnInterval(data) {
       let days = data.get('returnIntervalDays', 0);
-      return days is int && days >= 0 && days <= 36500;
+      return days == null || days == '' || (days is int && days >= 0 && days <= 36500);
     }
 
     match /smartReturn/{id} {

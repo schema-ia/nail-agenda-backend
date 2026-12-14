@@ -29,7 +29,8 @@ async function service(id, days) {
   const reference = doc('service', id);
   const before = await reference.get();
   await reference.set({empresaId: 'salon-a', ownerId: 'salon-a', rowKey: id, name: id,
-    active: true, durationMinutes: 30, price: 50, returnIntervalDays: days});
+    active: true, durationMinutes: 30, price: 50,
+    ...(days === undefined ? {} : {returnIntervalDays: days})});
   const after = await reference.get();
   await functions.syncReturnService.run({data: {before, after}, params: {id}});
 }
@@ -69,9 +70,13 @@ test('Retorno Inteligente e reservas com dados fictícios', async (t) => {
   await batch.commit();
 
   await t.test('sem intervalo, ativação histórica, situações e serviços independentes', async () => {
-    await service('lashes', 0);
     await reconcile(pair('camila', 'lashes'));
     assert.equal(await saved('camila', 'lashes'), undefined);
+    for (const disabled of [undefined, null, '', 0, -5, 1.5]) {
+      await service('lashes', disabled);
+      await reconcile(pair('camila', 'lashes'));
+      assert.equal(await saved('camila', 'lashes'), undefined);
+    }
     await service('lashes', 15);
     const today = salonDay(now);
     assert.equal((await saved('camila', 'lashes')).dueDay, today - 5);
@@ -126,7 +131,7 @@ test('Retorno Inteligente e reservas com dados fictícios', async (t) => {
   await t.test('alterar, desativar, reativar e concluir com pagamento', async () => {
     await service('lashes', 21);
     assert.equal((await saved('camila', 'lashes')).dueDay, salonDay(now) + 1);
-    await service('lashes', 0);
+    await service('lashes', undefined);
     assert.equal((await saved('camila', 'lashes')).listed, false);
     await service('lashes', 15);
     assert.equal((await saved('camila', 'lashes')).state, 'snoozed');

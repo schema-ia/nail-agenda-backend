@@ -25,7 +25,7 @@ O documento `smartReturn/{sha256([empresaId, customerId, servicoId])}` é uma pr
 - `updateSmartReturn` verifica a titularidade e o ciclo atual antes de atualizar contato ou adiamento. O WhatsApp permanece manual.
 - `processarRetornosDiarios` é a única função agendada. Executa às 05h em `America/Sao_Paulo`, em `southamerica-east1`, com 256 MiB, zero instâncias mínimas, uma instância máxima e até nove minutos. Consulta somente `nextProcessAt` elegível. Pagina de 100 em 100 e agrupa até dez transações concorrentes. Cada transação relê a projeção antes de atualizá-la. Uma repetição recomeça pelos registros ainda elegíveis. Pendências vencidas continuam visíveis sem gravações diárias de troca de categoria.
 
-O campo `returnIntervalDays` aceita inteiros de 1 a 36.500. O valor zero ou a ausência do campo indica serviço sem lembrete. Os controles podem ser lidos apenas pela empresa autenticada. Gravações diretas são proibidas. Os campos de sincronização são exclusivos do backend.
+O campo `returnIntervalDays` aceita inteiros de 1 a 36.500. A ausência do campo, um valor nulo, vazio ou zero indicam serviço sem lembrete. Nenhum cadastro existente precisa ser atualizado. Os controles podem ser lidos apenas pela empresa autenticada. Gravações diretas são proibidas. Os campos de sincronização são exclusivos do backend.
 
 ### Índices
 
