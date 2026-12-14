@@ -48,7 +48,18 @@ service cloud.firestore {
     function validService(data) {
       return nonempty(data.name)
         && data.durationMinutes is int && data.durationMinutes > 0
-        && data.price is number && data.price >= 0;
+        && data.price is number && data.price >= 0
+        && validReturnInterval(data);
+    }
+
+    function validReturnInterval(data) {
+      let days = data.get('returnIntervalDays', 0);
+      return days is int && days >= 0 && days <= 36500;
+    }
+
+    match /smartReturn/{id} {
+      allow read: if canReadTenant();
+      allow write: if false;
     }
 
     function belongsToSalon(collection, id, empresaId) {
@@ -97,7 +108,7 @@ service cloud.firestore {
 
     match /service/{id} {
       allow read: if canReadLegacyOrTenant();
-      allow create: if canCreateLegacy()
+      allow create: if (canCreateLegacy() && validReturnInterval(request.resource.data))
         || (matchingTenantOwner(request.resource.data) && canCreateInTenant()
         && request.resource.data.rowKey == id
         && validService(request.resource.data));
@@ -118,8 +129,9 @@ service cloud.firestore {
         && nonempty(request.resource.data.nome);
     }
 
-    function protectedWhatsAppFields() {
-      return ['whatsappVersion', 'whatsappConfirmation', 'whatsappInitialStatus', 'whatsappReminderStatus'];
+    function protectedBackendFields() {
+      return ['whatsappVersion', 'whatsappConfirmation', 'whatsappInitialStatus', 'whatsappReminderStatus',
+        'smartReturnSync', 'smartReturnOutcome'];
     }
 
     match /whatsappConfig/{id} {
@@ -132,12 +144,12 @@ service cloud.firestore {
 
     match /appointment/{id} {
       allow read: if canReadLegacyOrTenant();
-      allow create: if !request.resource.data.keys().hasAny(protectedWhatsAppFields())
+      allow create: if !request.resource.data.keys().hasAny(protectedBackendFields())
         && (canCreateLegacy()
           || (matchingTenantOwner(request.resource.data) && canCreateInTenant()
             && validAppointment(request.resource.data)));
       allow update: if canUpdateInTenant()
-        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(protectedWhatsAppFields())
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(protectedBackendFields())
         && matchingTenantOwner(request.resource.data)
         && request.resource.data.ownerId == resource.data.ownerId && validAppointment(request.resource.data);
     }
