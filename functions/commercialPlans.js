@@ -10,10 +10,18 @@ function accessRef(db, empresaId) {
   return db.collection('mercadoPagoTestAccess').doc(empresaId);
 }
 
+function activeCoverage(access, now) {
+  if (access?.environment !== 'test') return null;
+  const periods = [
+    {plan: access.nextPaidPlan, from: access.nextPaidFrom?.toMillis(), until: access.nextPaidUntil?.toMillis()},
+    {plan: access.paidPlan, from: access.paidFrom?.toMillis(), until: access.paidUntil?.toMillis()},
+  ];
+  return periods.find(period => Object.hasOwn(plans, period.plan) && period.from <= now && now < period.until) ?? null;
+}
+
 function effectivePlan(access, now) {
-  return access?.environment === 'test' && access.paidUntil?.toMillis() > now &&
-    access.paidFrom?.toMillis() <= now && Object.hasOwn(plans, access.paidPlan)
-    ? access.paidPlan : 'gratuito';
+  const plan = activeCoverage(access, now)?.plan ?? 'gratuito';
+  return plan === 'pro' && access.courtesyUntil?.toMillis() > now ? 'equipe' : plan;
 }
 
 const saoPaulo = new Intl.DateTimeFormat('en-CA', {
@@ -51,4 +59,4 @@ function bookingCount(db, empresaId, month, limit) {
   return (limit == null ? query : query.limit(limit)).count();
 }
 
-module.exports = {plans, accessRef, effectivePlan, bookingMonth, bookingCount};
+module.exports = {plans, accessRef, activeCoverage, effectivePlan, bookingMonth, bookingCount};

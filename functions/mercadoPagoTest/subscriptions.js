@@ -3,11 +3,12 @@ const {Timestamp} = require('firebase-admin/firestore');
 const {HttpsError} = require('firebase-functions/v2/https');
 const {id, numberId, cents, verifiedSeller, checkoutUrl} = require('./provider');
 
-const {plans, accessRef, effectivePlan, bookingMonth, bookingCount} = require('../commercialPlans');
+const {plans, accessRef, activeCoverage, effectivePlan, bookingMonth, bookingCount} = require('../commercialPlans');
+const {validRecurringAmount, invoicePlan, time} = require('./billingRates');
+const {buildPlanChanges, detailsForChange} = require('./planChanges');
 const currency = 'BRL';
 const states = new Set(['pending', 'authorized', 'paused', 'cancelled']);
 const recurring = {frequency: 1, frequency_type: 'months', currency_id: currency};
-const time = (value) => typeof value === 'string' ? Date.parse(value) : NaN;
 const stamp = (ms) => Timestamp.fromMillis(ms);
 
 function refs(db, empresaId) {
@@ -46,8 +47,10 @@ function validSubscription(sub, attempt, ref, settings, seller) {
     seller === attempt.sellerId && numberId(sub.application_id) === attempt.applicationId &&
     isPayer && states.has(sub.status) && terms?.currency_id === currency &&
     terms.frequency === recurring.frequency && terms.frequency_type === recurring.frequency_type &&
-    cents(terms.transaction_amount) === attempt.amountCents && !terms.free_trial?.frequency;
+    validRecurringAmount(attempt, cents(terms.transaction_amount)) && !terms.free_trial?.frequency;
 }
+
+const planChanges = buildPlanChanges({refs, validTenant, validSubscription});
 
 function creationResult(plan, link = null, attemptId = null, chargeRevision = 0) {
   const {amountCents, professionals, monthlyBookings} = plans[plan];
@@ -70,6 +73,14 @@ async function createSubscription({db, api, settings, now = Date.now}, request) 
   const operation = request.data?.operation;
   if (operation === 'confirmCheckout' && Object.keys(request.data).length === 2 && id(request.data.attemptId)) {
     return confirmCheckout(db, empresaId, request.data.attemptId, now);
+  }
+  if (operation === 'previewPlanChange' && Object.keys(request.data).length === 2 &&
+      ['pro', 'equipe'].includes(request.data.plan)) {
+    return planChanges.run({db, api, settings, now}, empresaId, operation, request.data.plan);
+  }
+  if (operation === 'applyPlanChange' && Object.keys(request.data).length === 2 &&
+      id(request.data.changeToken)) {
+    return planChanges.run({db, api, settings, now}, empresaId, operation, request.data.changeToken);
   }
   if (operation === 'finance') return loadFinance(db, empresaId, request.data, now());
   if (Object.keys(request.data ?? {}).length === 1 && ['status', 'details', 'cancel'].includes(operation)) {
@@ -113,6 +124,9 @@ async function createSubscription({db, api, settings, now = Date.now}, request) 
     assertTenant(config, companyRow.data());
     const current = config.currentAttempt
       ? (await tx.get(attempts.doc(config.currentAttempt))).data() : null;
+    if (current?.planChange?.state === 'applying') {
+      throw new HttpsError('failed-precondition', 'Confira a alteração da assinatura em andamento.');
+    }
     if (current && current.status !== 'cancelled') {
       if (current.plan === plan && current.status === 'pending' && current.checkoutUrl &&
           current.buyerId === numberId(config.buyerId) && current.sellerId === seller &&
@@ -224,14 +238,18 @@ async function manageSubscription({db, api, settings, now}, uid, operation) {
   }
   const currentTime = now();
   const paidPlan = effectivePlan(view.data(), currentTime);
+  const paidUntil = activeCoverage(view.data(), currentTime)?.until ?? view.get('paidUntil')?.toMillis() ?? null;
   const bookingProfessionalId = salon.get('bookingProfessionalId') || uid;
   if (operation === 'status') return {effectivePlan: paidPlan, bookingProfessionalId,
-    paidUntil: view.get('paidUntil')?.toMillis() ?? null};
+    paidUntil};
   const test = (await tenant.get()).data();
   const testEnabled = Boolean(validTenant(test, salon.data(), uid));
   const activeAttempt = testEnabled && test.currentAttempt
     ? (await db.collection('mercadoPagoTestAttempts').doc(test.currentAttempt).get()).data() : null;
   if (operation === 'cancel') {
+    if (activeAttempt?.planChange?.state === 'applying') {
+      throw new HttpsError('failed-precondition', 'Confira a alteração de plano em andamento antes de cancelar.');
+    }
     if (!testEnabled || activeAttempt?.empresaId !== uid || !id(activeAttempt.subscriptionId)) {
       throw new HttpsError('permission-denied', 'Assinatura de teste indisponível.');
     }
@@ -267,25 +285,29 @@ async function manageSubscription({db, api, settings, now}, uid, operation) {
   }
   const attemptId = activeAttempt?.empresaId === uid ? test.currentAttempt : null;
   const lastChargeStatus = attemptId && view.get('currentAttempt') === attemptId ? view.get('lastChargeStatus') : null;
-  return {effectivePlan: paidPlan, bookingProfessionalId, catalog: plans, usage, month: month.key, nextChargeAt,
+  return {...detailsForChange(activeAttempt, view.data(), currentTime),
+    effectivePlan: paidPlan, bookingProfessionalId, catalog: plans, usage, month: month.key, nextChargeAt,
     attemptId, lastChargeStatus: lastChargeStatus ?? null,
     chargeRevision: attemptId && view.get('currentAttempt') === attemptId ? view.get('lastChargeModified') ?? 0 : 0,
-    paidUntil: view.get('paidUntil')?.toMillis() ?? null, testEnabled,
+    paidUntil, testEnabled,
     subscriptionStatus: activeAttempt?.status ?? view.get('subscriptionStatus') ?? 'none',
-    canCancel: Boolean(activeAttempt?.subscriptionId && ['authorized', 'paused', 'pending'].includes(activeAttempt.status))};
+    canCancel: Boolean(activeAttempt?.planChange?.state !== 'applying' && activeAttempt?.subscriptionId && ['authorized', 'paused', 'pending'].includes(activeAttempt.status))};
 }
 
-function invoiceAndPayment(invoice, payment, subscription, attempt, now) {
+function invoiceAndPayment(invoice, payment, subscription, attempt, stored, now) {
   if (invoice?.currency_id == null || invoice.transaction_amount == null) {
     throw new Error('Incomplete invoice terms');
   }
   if (!numberId(invoice.id) || invoice.preapproval_id !== subscription.id ||
       (invoice.external_reference && invoice.external_reference !== subscription.external_reference) ||
-      invoice.currency_id !== currency || cents(invoice.transaction_amount) !== attempt.amountCents) return null;
+      invoice.currency_id !== currency) return null;
+  const plan = invoicePlan(attempt, invoice, stored);
+  if (!plan) return null;
+  const amountCents = cents(invoice.transaction_amount);
   const debit = time(invoice.debit_date);
   const modified = time(invoice.last_modified);
   if (!Number.isFinite(debit) || !Number.isFinite(modified)) throw new Error('Incomplete invoice dates');
-  if (!payment) return {debit, modified, status: invoice.payment?.status ?? invoice.status};
+  if (!payment) return {debit, modified, plan, amountCents, status: invoice.payment?.status ?? invoice.status};
   if (payment.currency_id == null || payment.transaction_amount == null ||
       payment.collector_id == null || payment.payer?.id == null || payment.status == null ||
       (payment.status === 'approved' && (payment.captured == null || !Number.isFinite(time(payment.date_approved))))) {
@@ -293,12 +315,12 @@ function invoiceAndPayment(invoice, payment, subscription, attempt, now) {
   }
   const paymentId = numberId(payment.id);
   if (!paymentId || paymentId !== numberId(invoice.payment?.id) ||
-      payment.currency_id !== currency || cents(payment.transaction_amount) !== attempt.amountCents ||
+      payment.currency_id !== currency || cents(payment.transaction_amount) !== amountCents ||
       numberId(payment.collector_id) !== attempt.sellerId || numberId(payment.payer?.id) !== attempt.buyerId) return null;
   const approvedAt = time(payment.date_approved);
   const refunded = cents(payment.transaction_amount_refunded ?? 0);
   return {
-    debit, modified: Math.max(modified, time(payment.date_last_updated) || 0), paymentId, status: payment.status,
+    debit, plan, amountCents, modified: Math.max(modified, time(payment.date_last_updated) || 0), paymentId, status: payment.status,
     approved: invoice.payment.status === 'approved' && payment.status === 'approved' &&
       payment.captured === true && refunded === 0 && Number.isFinite(approvedAt) &&
       debit >= attempt.createdAt.toMillis() - 300000 && debit <= now &&
@@ -356,10 +378,16 @@ async function applyEvent(db, settings, seller, subscription, invoice, payment, 
     const order = subscriptionOrder(subscription, attempt);
     const updateSubscription = order && Object.keys(order).length > 0;
 
-    const charge = invoice ? invoiceAndPayment(invoice, payment, subscription, attempt, now) : null;
-    if (invoice && !charge) return;
-    const invoiceRef = charge ? ref.collection('invoices').doc(numberId(invoice.id)) : null;
+    const invoiceId = invoice && numberId(invoice.id);
+    if (invoice && !invoiceId) return;
+    const invoiceRef = invoiceId ? ref.collection('invoices').doc(invoiceId) : null;
     const oldInvoice = invoiceRef ? (await tx.get(invoiceRef)).data() : null;
+    if (invoice && attempt.planChange?.state === 'applying' &&
+        cents(invoice.transaction_amount) === attempt.planChange.toCents) {
+      throw new Error('Invoice awaiting plan change reconciliation');
+    }
+    const charge = invoice ? invoiceAndPayment(invoice, payment, subscription, attempt, oldInvoice, now) : null;
+    if (invoice && !charge) return;
     const paymentRef = charge?.approved
       ? db.collection('mercadoPagoTestPayments').doc(charge.paymentId) : null;
     const oldPayment = paymentRef ? await tx.get(paymentRef) : null;
@@ -374,8 +402,12 @@ async function applyEvent(db, settings, seller, subscription, invoice, payment, 
     }
     if (updateSubscription) {
       const link = checkoutUrl(subscription.init_point, subscription.id);
+      const change = attempt.planChange;
+      const cancelledBeforeChange = change?.state === 'applying' && subscription.status === 'cancelled' &&
+        cents(subscription.auto_recurring.transaction_amount) === change.fromCents;
       tx.update(ref, {
         subscriptionId: subscription.id, ...order, status: subscription.status,
+        ...(cancelledBeforeChange && {planChange: {...change, state: 'declined'}}),
         ...(subscription.status === 'pending' && link && {checkoutUrl: link}),
       });
       if (current) {
@@ -388,7 +420,7 @@ async function applyEvent(db, settings, seller, subscription, invoice, payment, 
       tx.set(invoiceRef, {
         modified: Math.max(charge.modified, oldInvoice?.modified ?? 0), debitAt: stamp(charge.debit),
         status: charge.modified >= (oldInvoice?.modified ?? 0) ? charge.status ?? 'unknown' : oldInvoice.status,
-        granted: Boolean(grant || oldInvoice?.granted),
+        granted: Boolean(grant || oldInvoice?.granted), amountCents: charge.amountCents, plan: charge.plan,
       });
       if (current && (view?.currentAttempt !== external || !view.lastChargeAt ||
           charge.debit > view.lastChargeAt.toMillis() ||
@@ -400,12 +432,29 @@ async function applyEvent(db, settings, seller, subscription, invoice, payment, 
     }
     if (grant) {
       const end = paidThrough(charge.debit);
-      tx.create(paymentRef, {attempt: external, invoice: invoiceRef.id, paidUntil: stamp(end)});
-      if (end > (view?.paidUntil?.toMillis() ?? 0)) {
-        viewChanges.paidPlan = attempt.plan;
+      tx.create(paymentRef, {attempt: external, invoice: invoiceRef.id, paidUntil: stamp(end),
+        amountCents: charge.amountCents, plan: charge.plan});
+      const change = attempt.planChange;
+      const pastEnd = Math.max(view?.paidUntil?.toMillis() ?? 0, view?.nextPaidUntil?.toMillis() ?? 0);
+      if (current && change?.state === 'awaiting' && charge.plan === change.to &&
+          end > change.paidUntil && end > pastEnd) {
+        tx.update(ref, {planChange: {...change, state: 'settled', settledAt: now}});
+      }
+      if (current && end > pastEnd) {
+        if (charge.plan === 'equipe' && config.courtesyUsed === true) {
+          tx.update(tenant, {courtesyUsed: false});
+        }
+        const coverage = activeCoverage(view, now);
         viewChanges.paidAttempt = external;
-        viewChanges.paidFrom = stamp(charge.debit);
-        viewChanges.paidUntil = stamp(end);
+        if (charge.plan === 'pro' && coverage?.plan === 'equipe' && coverage.until > now) {
+          // A captured, early renewal must not cut short the already-paid Team period.
+          viewChanges.nextPaidPlan = charge.plan;
+          viewChanges.nextPaidFrom = stamp(coverage.until);
+          viewChanges.nextPaidUntil = stamp(end);
+        } else {
+          Object.assign(viewChanges, {paidPlan: charge.plan, paidFrom: stamp(charge.debit), paidUntil: stamp(end),
+            nextPaidPlan: null, nextPaidFrom: null, nextPaidUntil: null});
+        }
       }
     }
     if (Object.keys(viewChanges).length) {
@@ -459,6 +508,16 @@ async function handleEvent({db, api, settings, now = Date.now}, event) {
   if (!subscriptionId) return;
   const subscription = await api(`/preapproval/${subscriptionId}`);
   if (subscription?.id !== subscriptionId) throw new Error('Incomplete subscription lookup');
+  const external = subscription.external_reference;
+  if (typeof external === 'string' && /^schema-test-[a-f0-9-]{36}$/.test(external)) {
+    const attempt = (await db.collection('mercadoPagoTestAttempts').doc(external).get()).data();
+    const change = attempt?.planChange;
+    if (change?.state === 'applying' &&
+        cents(subscription.auto_recurring?.transaction_amount) === change.toCents &&
+        validSubscription(subscription, attempt, external, settings, seller)) {
+      await planChanges.confirmed(db, settings, seller, attempt.empresaId, external, subscription, now);
+    }
+  }
   await applyEvent(db, settings, seller, subscription, invoice, payment, now());
 }
 

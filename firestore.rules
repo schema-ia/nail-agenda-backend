@@ -58,20 +58,31 @@ service cloud.firestore {
       return days == null || days == '' || (days is int && days >= 0);
     }
 
+    function hasNextPaidPeriod(data) {
+      return data.get('nextPaidFrom', null) is timestamp && data.get('nextPaidUntil', null) is timestamp
+        && data.nextPaidFrom <= request.time && request.time < data.nextPaidUntil;
+    }
+
+    function paidPlanAtRequest(data) {
+      return hasNextPaidPeriod(data) ? data.nextPaidPlan : data.paidPlan;
+    }
+
     function paidEntitlement(empresaId) {
       let path = /databases/$(database)/documents/mercadoPagoTestAccess/$(empresaId);
       return exists(path) && get(path).data.environment == 'test'
-        && get(path).data.paidFrom <= request.time && request.time < get(path).data.paidUntil;
+        && (hasNextPaidPeriod(get(path).data)
+          || (get(path).data.paidFrom <= request.time && request.time < get(path).data.paidUntil));
     }
 
     function paidFeature(empresaId) {
       return paidEntitlement(empresaId) &&
-        get(/databases/$(database)/documents/mercadoPagoTestAccess/$(empresaId)).data.paidPlan in ['pro', 'equipe'];
+        paidPlanAtRequest(get(/databases/$(database)/documents/mercadoPagoTestAccess/$(empresaId)).data) in ['pro', 'equipe'];
     }
 
     function teamPlan(empresaId) {
-      return paidEntitlement(empresaId) &&
-        get(/databases/$(database)/documents/mercadoPagoTestAccess/$(empresaId)).data.paidPlan == 'equipe';
+      let data = get(/databases/$(database)/documents/mercadoPagoTestAccess/$(empresaId)).data;
+      return paidEntitlement(empresaId) && (paidPlanAtRequest(data) == 'equipe' ||
+        (paidPlanAtRequest(data) == 'pro' && data.get('courtesyUntil', request.time) > request.time));
     }
 
     function validBookingProfessional(before, after, empresaId) {
@@ -193,7 +204,7 @@ service cloud.firestore {
     }
 
     function billingFields() {
-      return ['plan', 'paidPlan', 'effectivePlan', 'paidFrom', 'paidUntil', 'subscriptionStatus'];
+      return ['plan', 'paidPlan', 'effectivePlan', 'paidFrom', 'paidUntil', 'subscriptionStatus', 'courtesyUntil', 'nextPaidPlan', 'nextPaidFrom', 'nextPaidUntil'];
     }
 
     match /empresa/{id} {
