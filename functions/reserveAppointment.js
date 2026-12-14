@@ -3,8 +3,6 @@ const admin = require('firebase-admin');
 const {createHash} = require('node:crypto');
 const {getFirestore, Timestamp, FieldValue} = require('firebase-admin/firestore');
 
-const {planAppointmentChange} = require('./smartReturns');
-
 if (admin.apps.length === 0) admin.initializeApp();
 
 const unavailable = 'Horário indisponível para esta profissional. Escolha outro horário.';
@@ -103,7 +101,6 @@ exports.reserveAppointment = functions.region('southamerica-east1').https.onCall
   }
   const start = timestamp(booking.start);
   const end = timestamp(Math.max(booking.end, booking.start + durationMinutes * 60000));
-  const returnDate = booking.returnDate == null ? null : timestamp(booking.returnDate);
   if (!Number.isSafeInteger(booking.end) || booking.end <= booking.start) {
     throw invalid('O término precisa ser posterior ao início.');
   }
@@ -146,8 +143,7 @@ exports.reserveAppointment = functions.region('southamerica-east1').https.onCall
           if (saved.empresaId === empresaId && saved.customerId === (newCustomerId ?? customerId)
             && saved.profissionalId === profissionalId && saved.servicoId === servicoId
             && saved.start?.isEqual(start) && saved.end?.isEqual(end)
-            && saved.title === title && saved.total === total && saved.durationMinutes === durationMinutes
-            && (returnDate == null || saved.returnDate?.isEqual(returnDate))) {
+            && saved.title === title && saved.total === total && saved.durationMinutes === durationMinutes) {
             return reply({code: 'saved', rowKey});
           }
           throw new functions.https.HttpsError('failed-precondition',
@@ -218,13 +214,9 @@ exports.reserveAppointment = functions.region('southamerica-east1').https.onCall
       const changes = {
         title, customer: customerName, customerId: bookingCustomerId,
         profissionalId, profissionalNome: professional.nome, servicoId,
-        start, end, durationMinutes, total, smartReturnSync: true, smartReturnOutcome: null,
-        ...(returnDate == null ? {} : {returnDate}),
+        start, end, durationMinutes, total,
         serviceSnapshot: before?.servicoId === servicoId ? (before.serviceSnapshot || serviceName) : serviceName,
       };
-      const syncReturn = await planAppointmentChange(db, transaction, reference.id, before,
-        {...changes, empresaId, status: 'Marcado'}, services.docs[0].data());
-      syncReturn();
       if (newCustomerRef) {
         transaction.create(newCustomerRef, {rowKey: newCustomerId, empresaId, ownerId: empresaId, name, whatsapp});
       }
@@ -232,7 +224,7 @@ exports.reserveAppointment = functions.region('southamerica-east1').https.onCall
       if (reschedule) {
         transaction.update(reference, changes);
       } else {
-        transaction.create(reference, {...changes, rowKey, empresaId, ownerId: empresaId, status: 'Marcado', ...(returnDate == null ? {} : {returnStatus: 'Pendente'})});
+        transaction.create(reference, {...changes, rowKey, empresaId, ownerId: empresaId, status: 'Marcado'});
       }
       return reply({code: 'saved', rowKey});
     });

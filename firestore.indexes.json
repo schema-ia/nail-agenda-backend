@@ -341,11 +341,7 @@
           "order": "ASCENDING"
         },
         {
-          "fieldPath": "listed",
-          "order": "ASCENDING"
-        },
-        {
-          "fieldPath": "displayDay",
+          "fieldPath": "dueAt",
           "order": "ASCENDING"
         }
       ]

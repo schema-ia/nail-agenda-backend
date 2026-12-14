@@ -6,194 +6,275 @@ const {getFirestore, Timestamp} = require('firebase-admin/firestore');
 if (!/^127\.0\.0\.1:\d+$/.test(process.env.FIRESTORE_EMULATOR_HOST ?? '')) {
   throw new Error('Run this suite against a local Firestore emulator.');
 }
-process.env.GCLOUD_PROJECT = 'demo-smart-returns';
+const project = 'demo-smart-returns';
+process.env.GCLOUD_PROJECT = project;
 const functions = require('../index');
-const {keyFor, reconcile, salonDay} = require('../smartReturns');
 const db = getFirestore();
-const DAY = 86400000;
+const root = `projects/${project}/databases/(default)/documents`;
+const base = `http://${process.env.FIRESTORE_EMULATOR_HOST}/v1/${root}`;
+const day = 86400000;
 const now = Date.now();
-const date = (days) => Timestamp.fromMillis(now + days * DAY);
-const doc = (collection, id) => db.collection(collection).doc(id);
-const appointment = (rowKey, customerId, servicoId, days, status = 'Concluído', more = {}) => ({
-  rowKey, customerId, servicoId, empresaId: 'salon-a', ownerId: 'salon-a',
-  profissionalId: 'ana', profissionalNome: 'Ana', customer: 'Camila Barbosa',
-  start: date(days), end: Timestamp.fromMillis(now + days * DAY + 1800000),
-  status, durationMinutes: 30, total: 50, ...more,
-});
-const pair = (customerId, servicoId) => ({empresaId: 'salon-a', customerId, servicoId});
-const ref = (customer, service) => doc('smartReturn', keyFor(pair(customer, service)));
-const saved = async (customer, service) => (await ref(customer, service).get()).data();
-const call = (name, data, uid = 'salon-a') => functions[name].run({data, auth: {uid}});
-const status = (appointmentId, next) => call('updateAppointmentOutcome', {appointmentId, status: next});
-async function service(id, days) {
-  const reference = doc('service', id);
-  const before = await reference.get();
-  await reference.set({empresaId: 'salon-a', ownerId: 'salon-a', rowKey: id, name: id,
-    active: true, durationMinutes: 30, price: 50,
-    ...(days === undefined ? {} : {returnIntervalDays: days})});
-  const after = await reference.get();
-  await functions.syncReturnService.run({data: {before, after}, params: {id}});
+const time = (offset) => Timestamp.fromMillis(now + offset * day);
+const doc = (path) => db.doc(path);
+const company = 'salon-a';
+const key = (customer, service = 'lashes') => `${company}~${customer}~${service}`;
+const pathFor = (customer, service) => `smartReturn/${key(customer, service)}`;
+const cycle = async (customer, service) => (await doc(pathFor(customer, service)).get()).data();
+
+function auth(uid) {
+  const body = {sub: uid, user_id: uid, aud: project, iss: `https://securetoken.google.com/${project}`,
+    iat: Math.floor(now / 1000) - 15, exp: Math.floor(now / 1000) + 3600,
+    firebase: {sign_in_provider: 'custom'}};
+  return 'Bearer ' + [{alg: 'none', typ: 'JWT'}, body]
+    .map((x) => Buffer.from(JSON.stringify(x)).toString('base64url')).join('.') + '.';
 }
-async function reserve(rowKey, customerId, serviceId, professionalId, start, more = {}) {
+
+function firestoreValue(value) {
+  if (value instanceof Timestamp) return {timestampValue: value.toDate().toISOString()};
+  if (value === null) return {nullValue: null};
+  if (typeof value === 'number') return Number.isInteger(value)
+    ? {integerValue: String(value)} : {doubleValue: value};
+  if (typeof value === 'boolean') return {booleanValue: value};
+  return {stringValue: value};
+}
+
+function write(path, data, mask = Object.keys(data)) {
+  const fields = Object.fromEntries(Object.entries(data).map(([name, value]) => [name, firestoreValue(value)]));
+  const update = {name: `${root}/${path}`, fields};
+  return mask === null ? {update} : {update, updateMask: {fieldPaths: mask}};
+}
+
+async function commit(writes, expected = 200, uid = company) {
+  const response = await fetch(base + ':commit', {
+    method: 'POST',
+    headers: {Authorization: auth(uid), 'Content-Type': 'application/json'},
+    body: JSON.stringify({writes}),
+  });
+  assert.equal(response.status, expected, await response.text());
+}
+
+function appointment(id, customer, service, offset, extras = {}) {
+  return {rowKey: id, empresaId: company, ownerId: company, customerId: customer,
+    servicoId: service, profissionalId: 'ana', profissionalNome: 'Ana', customer: 'Camila Barbosa',
+    start: time(offset), end: Timestamp.fromMillis(time(offset).toMillis() + 1800000),
+    status: 'Marcado', durationMinutes: 30, total: 50, ...extras};
+}
+
+function projection(booking, service, id = booking.rowKey) {
+  const returnId = key(booking.customerId, booking.servicoId);
+  const dueAt = Timestamp.fromMillis(booking.start.toMillis() + service.returnIntervalDays * day);
+  return {returnId, empresaId: booking.empresaId, customerId: booking.customerId,
+    customerName: booking.customer, servicoId: booking.servicoId, serviceName: service.name,
+    lastAppointmentId: id, lastStart: booking.start, professionalId: booking.profissionalId,
+    professionalName: booking.profissionalNome, serviceGeneration: service.returnGeneration ?? 0,
+    dueAt, nextProcessAt: dueAt, contactedAt: null, snoozeUntil: null, pauseCycleId: null, state: 'scheduled'};
+}
+
+async function complete(row, options = {}) {
+  const config = (await doc(`service/${row.servicoId}`).get()).data();
+  const data = {status: 'Concluído', ...options};
+  const writes = [write(`appointment/${row.rowKey}`, data)];
+  const previous = await cycle(row.customerId, row.servicoId);
+  if (Number.isInteger(config?.returnIntervalDays) && config.returnIntervalDays > 0 &&
+      row.start.toMillis() <= now && (!previous || previous.lastStart.toMillis() < row.start.toMillis())) {
+    writes.push(write(pathFor(row.customerId, row.servicoId), projection(row, config), null));
+  }
+  await commit(writes);
+}
+
+async function futureFor(customer, service = 'lashes') {
+  const query = await db.collection('appointment').where('empresaId', '==', company)
+    .where('customerId', '==', customer).where('servicoId', '==', service)
+    .where('status', '==', 'Marcado').where('start', '>', Timestamp.fromMillis(now))
+    .orderBy('start', 'desc').limit(1).get();
+  return query.docs[0]?.id;
+}
+
+async function reserve(id, customerId, professionalId, start) {
   return functions.reserveAppointment.run({responseVersion: 2, booking: {
-    rowKey, customerId, servicoId: serviceId, profissionalId: professionalId, start,
-    end: start + 1800000, reschedule: false, title: 'Teste', durationMinutes: 30, total: 50, ...more,
-  }}, {auth: {uid: 'salon-a'}});
+    rowKey: id, customerId, servicoId: 'lashes', profissionalId: professionalId, start,
+    end: start + 1800000, reschedule: false, title: 'Teste', durationMinutes: 30, total: 50,
+  }}, {auth: {uid: company}});
 }
+
 after(async () => admin.app().delete());
 
-test('Retorno Inteligente e reservas com dados fictícios', async (t) => {
+test('Retorno Inteligente com duas funções e gravações do aplicativo', async (t) => {
+  assert.deepEqual(Object.keys(functions).sort(), ['processarRetornosDiarios', 'reserveAppointment']);
   const batch = db.batch();
-  for (const uid of ['salon-a', 'salon-b']) batch.set(doc('empresa', uid), {proprietariaUid: uid});
-  for (const id of ['camila', 'bia', 'clara', 'diana']) {
-    batch.set(doc('customer', id), {empresaId: 'salon-a', rowKey: id, name: id});
+  for (const uid of [company, 'salon-b']) batch.set(doc(`empresa/${uid}`), {proprietariaUid: uid});
+  for (const id of ['camila', 'bia', 'clara', 'diana', 'rival']) {
+    batch.set(doc(`customer/${id}`), {empresaId: company, rowKey: id, name: id});
   }
   for (const id of ['ana', 'luz', 'closed']) {
-    batch.set(doc('profissional', id), {empresaId: 'salon-a', rowKey: id, nome: id,
+    batch.set(doc(`profissional/${id}`), {empresaId: company, rowKey: id, nome: id,
       ...(id === 'closed' ? {workWeekConfigured: true, workWeek: []} : {})});
   }
-  for (const entry of [
-    appointment('old', 'camila', 'lashes', -40, 'Concluído', {
-      returnDate: date(-30), returnStatus: 'Pendente',
-    }),
-    appointment('late', 'camila', 'lashes', -20),
-    appointment('today', 'bia', 'lashes', -15),
-    appointment('soon', 'clara', 'lashes', -13),
-    appointment('different', 'camila', 'nails', -16),
-    appointment('foreign', 'diana', 'lashes', -50, 'Concluído', {
-      empresaId: 'salon-b', ownerId: 'salon-b',
-    }),
-    appointment('future-done', 'camila', 'lashes', 3),
-    appointment('no-show', 'camila', 'lashes', -1, 'Falta'),
-    appointment('cancelled', 'camila', 'lashes', -1, 'Cancelado'),
-  ]) batch.set(doc('appointment', entry.rowKey), entry);
+  const config = (id, days) => ({empresaId: company, ownerId: company, rowKey: id,
+    name: id, active: true, durationMinutes: 30, price: 50,
+    ...(days === undefined ? {} : {returnIntervalDays: days})});
+  for (const [id, days] of [['lashes', 15], ['nails', 15], ['absent', undefined], ['null', null],
+    ['empty', ''], ['zero', 0]]) {
+    batch.set(doc(`service/${id}`), config(id, days));
+  }
+  const expired = appointment('expired', 'camila', 'lashes', -20);
+  const today = appointment('today', 'bia', 'lashes', -15);
+  const soon = appointment('soon', 'clara', 'lashes', -13);
+  const nails = appointment('other-service', 'camila', 'nails', -20);
+  const older = appointment('older', 'camila', 'lashes', -21);
+  const next = appointment('next-cycle', 'camila', 'lashes', -1, {returnDate: time(50)});
+  const noInterval = ['absent', 'null', 'empty', 'zero'].map((id) => appointment(id, 'diana', id, -5));
+  for (const row of [expired, today, soon, nails, older, next, ...noInterval]) {
+    batch.set(doc(`appointment/${row.rowKey}`), row);
+  }
   await batch.commit();
 
-  await t.test('sem intervalo, ativação histórica, situações e serviços independentes', async () => {
-    await reconcile(pair('camila', 'lashes'));
-    assert.equal(await saved('camila', 'lashes'), undefined);
-    for (const disabled of [undefined, null, '', 0, -5, 1.5]) {
-      await service('lashes', disabled);
-      await reconcile(pair('camila', 'lashes'));
-      assert.equal(await saved('camila', 'lashes'), undefined);
-    }
-    await service('lashes', 15);
-    const today = salonDay(now);
-    assert.equal((await saved('camila', 'lashes')).dueDay, today - 5);
-    assert.equal((await saved('bia', 'lashes')).dueDay, today);
-    assert.equal((await saved('clara', 'lashes')).dueDay, today + 2);
-    assert.equal((await saved('camila', 'lashes')).professionalName, 'Ana');
-    assert.equal(await saved('diana', 'lashes'), undefined);
-    await service('nails', 15);
-    assert.equal((await saved('camila', 'nails')).dueDay, today - 1);
-    assert.equal((await doc('appointment', 'old').get()).get('returnStatus'), 'Pendente');
+  await t.test('conclusão atômica, datas, serviços independentes e intervalo opcional', async () => {
+    const ref = await fetch(`${base}/${pathFor('camila')}`, {headers: {Authorization: auth(company)}});
+    assert.equal(ref.status, 404, await ref.text());
+    await commit([write('appointment/expired', {status: 'Concluído'})], 403);
+    await commit([write(pathFor('camila'), projection(expired, config('lashes', 15)), null)], 403);
+    await commit([write('appointment/expired', {status: 'Concluído'}),
+      write(pathFor('camila'), {...projection(expired, config('lashes', 15)), dueAt: time(100)}, null)], 403);
+    for (const row of [expired, today, soon, nails, older, ...noInterval]) await complete(row);
+    assert.equal((await cycle('camila')).dueAt.toMillis(), time(-5).toMillis());
+    assert.equal((await cycle('bia')).dueAt.toMillis(), time(0).toMillis());
+    assert.equal((await cycle('clara')).dueAt.toMillis(), time(2).toMillis());
+    assert.equal((await cycle('camila', 'nails')).lastAppointmentId, nails.rowKey);
+    assert.equal((await cycle('camila')).lastAppointmentId, expired.rowKey);
+    for (const row of noInterval) assert.equal(await cycle('diana', row.servicoId), undefined);
   });
 
-  await t.test('agendamento com outra profissional, cancelamento, falta e reagendamento', async () => {
-    const start = now + 5 * DAY;
-    assert.equal((await reserve('future', 'camila', 'lashes', 'luz', start)).code, 'saved');
-    assert.equal((await saved('camila', 'lashes')).state, 'booked');
-    assert.equal((await saved('camila', 'nails')).state, 'pending');
-    await status('future', 'Cancelado');
-    assert.equal((await saved('camila', 'lashes')).state, 'pending');
-    assert.equal((await reserve('future-2', 'camila', 'lashes', 'luz', start)).code, 'saved');
-    assert.equal((await reserve('future-2', 'camila', 'nails', 'luz', start, {reschedule: true})).code, 'saved');
-    assert.equal((await saved('camila', 'lashes')).state, 'pending');
-    assert.equal((await saved('camila', 'nails')).state, 'booked');
-    await status('future-2', 'Falta');
-    assert.equal((await saved('camila', 'nails')).state, 'pending');
+  await t.test('reserva, cancelamento e falta nativos preservam retorno e disponibilidade', async () => {
+    const start = time(5).toMillis();
+    assert.equal((await reserve('future', 'camila', 'luz', start)).code, 'saved');
+    assert.equal(await futureFor('camila'), 'future');
+    assert.equal(await futureFor('camila', 'nails'), undefined);
+    await commit([write('appointment/future', {status: 'Cancelado'})]);
+    assert.equal(await futureFor('camila'), undefined);
+    assert.equal((await reserve('future-2', 'camila', 'luz', start)).code, 'saved');
+    await commit([write('appointment/future-2', {status: 'Falta'})]);
+    assert.equal(await futureFor('camila'), undefined);
+    assert.equal((await cycle('camila')).lastAppointmentId, expired.rowKey);
+    await commit([write('appointment/future-2', {status: 'Marcado'})], 403);
+    await commit([write('appointment/future-2', {start: time(8), status: 'Falta'})], 403);
+    await commit([write('appointment/forged', appointment('forged', 'camila', 'lashes', 8), null)], 403);
   });
 
-  await t.test('contato, expiração, adiamento personalizado e função idempotente', async () => {
-    const row = ref('camila', 'lashes');
-    const before = await saved('camila', 'lashes');
-    await call('updateSmartReturn', {id: row.id, cycle: before.lastAppointmentId, action: 'contact'});
-    const contact = await saved('camila', 'lashes');
-    assert.equal(contact.state, 'contacted');
-    assert.equal(contact.nextProcessAt - contact.contactedAt, 7 * DAY);
-    await functions.processarRetornosDiarios.run({});
-    assert.equal((await saved('camila', 'lashes')).state, 'contacted');
-    await row.update({contactedAt: now - 8 * DAY, nextProcessAt: now - DAY});
-    await functions.processarRetornosDiarios.run({});
-    const expired = await row.get();
-    assert.equal(expired.get('state'), 'pending');
-    assert.equal(expired.get('nextProcessAt'), null);
-    await functions.processarRetornosDiarios.run({});
-    assert.ok((await row.get()).updateTime.isEqual(expired.updateTime));
-    await call('updateSmartReturn', {id: row.id, cycle: before.lastAppointmentId,
-      action: 'snooze', snoozeDay: salonDay(now) + 11});
-    const snoozed = await saved('camila', 'lashes');
-    assert.equal(snoozed.state, 'snoozed');
-    assert.equal(snoozed.dueDay, before.dueDay);
-    assert.equal(snoozed.snoozeDay, salonDay(now) + 11);
-  });
-
-  await t.test('alterar, desativar, reativar e concluir com pagamento', async () => {
-    await service('lashes', 21);
-    assert.equal((await saved('camila', 'lashes')).dueDay, salonDay(now) + 1);
-    await service('lashes', undefined);
-    assert.equal((await saved('camila', 'lashes')).listed, false);
-    await service('lashes', 15);
-    assert.equal((await saved('camila', 'lashes')).state, 'snoozed');
-    await doc('appointment', 'new-done').set(appointment('new-done', 'camila', 'lashes', -1, 'Marcado'));
-    await call('updateAppointmentOutcome', {appointmentId: 'new-done', status: 'Concluído',
-      paymentDate: now, complete: true, expectedTotal: 50});
-    const result = await saved('camila', 'lashes');
-    assert.equal(result.state, 'pending');
-    assert.equal(result.snoozeDay, null);
-    assert.equal(result.contactedAt, null);
-    assert.equal(result.dueDay, salonDay(now) + 14);
-    assert.equal((await doc('appointment', 'new-done').get()).get('paymentDate').toMillis(), now);
-  });
-
-  await t.test('isolamento da função e regras do Firestore', async () => {
-    await assert.rejects(call('updateSmartReturn', {id: ref('camila', 'lashes').id,
-      cycle: 'new-done', action: 'contact'}, 'salon-b'), {code: 'not-found'});
-    await assert.rejects(call('updateAppointmentOutcome', {appointmentId: 'new-done',
-      status: 'Falta'}, 'salon-b'), {code: 'not-found'});
-    const jwt = (uid) => [
-      {alg: 'none', typ: 'JWT'},
-      {sub: uid, user_id: uid, aud: 'demo-smart-returns',
-        iss: 'https://securetoken.google.com/demo-smart-returns', iat: Math.floor(now / 1000) - 15,
-        exp: Math.floor(now / 1000) + 3600, firebase: {sign_in_provider: 'custom'}},
-    ].map((data) => Buffer.from(JSON.stringify(data)).toString('base64url')).join('.') + '.';
-    const url = `http://${process.env.FIRESTORE_EMULATOR_HOST}/v1/projects/demo-smart-returns/databases/(default)/documents/smartReturn/${ref('camila', 'lashes').id}`;
-    const request = (uid, method = 'GET') => fetch(url, {method, headers: {Authorization: `Bearer ${jwt(uid)}`}});
-    assert.equal((await request('salon-a')).status, 200);
-    assert.equal((await request('salon-b')).status, 403);
-    assert.equal((await request('salon-a', 'DELETE')).status, 403);
-  });
-
-  await t.test('rotina diária pagina somente projeções elegíveis', async () => {
-    const collection = db.collection('smartReturn');
-    const batch = db.batch();
-    for (let i = 0; i < 105; i++) {
-      batch.set(collection.doc(`eligible-${i}`), {
-        empresaId: 'salon-b', state: 'booked', listed: false, dueDay: salonDay(now) - 1,
-        nextProcessAt: now - 30000, contactedAt: null, snoozeDay: null,
-      });
-    }
-    batch.set(collection.doc('not-yet-eligible'), {
-      empresaId: 'salon-b', state: 'booked', listed: false, dueDay: salonDay(now) - 1,
-      nextProcessAt: now + DAY,
+  await t.test('consultas do aplicativo por salão e janela de retorno', async () => {
+    const filter = (fieldPath, op, value) => ({
+      fieldFilter: {field: {fieldPath}, op, value: firestoreValue(value)},
     });
+    const query = async (collectionId, fields, uid = company) => {
+      const result = await fetch(base + ':runQuery', {
+        method: 'POST',
+        headers: {Authorization: auth(uid), 'Content-Type': 'application/json'},
+        body: JSON.stringify({structuredQuery: {
+          from: [{collectionId}],
+          where: {compositeFilter: {op: 'AND', filters: fields}},
+        }}),
+      });
+      return {status: result.status, data: await result.json()};
+    };
+    const tenant = filter('empresaId', 'EQUAL', company);
+    const result = await query('smartReturn', [tenant, filter('dueAt', 'LESS_THAN', time(3))]);
+    assert.equal(result.status, 200, JSON.stringify(result.data));
+    assert.equal(result.data.filter((row) => row.document).length, 4);
+    const bookings = await query('appointment', [tenant, filter('customerId', 'EQUAL', 'camila'),
+      filter('servicoId', 'EQUAL', 'lashes'), filter('status', 'EQUAL', 'Marcado'),
+      filter('start', 'GREATER_THAN', time(0))]);
+    assert.equal(bookings.status, 200, JSON.stringify(bookings.data));
+    for (const collection of ['customer', 'service']) {
+      const visible = await query(collection, [tenant]);
+      assert.equal(visible.status, 200, JSON.stringify(visible.data));
+    }
+    assert.equal((await query('smartReturn', [tenant, filter('dueAt', 'LESS_THAN', time(3))], 'salon-b')).status, 403);
+  });
+
+  await t.test('contato e adiamento nativos, limites e isolamento', async () => {
+    const path = pathFor('camila');
+    const contact = {state: 'contacted', contactedAt: time(0), nextProcessAt: time(7),
+      pauseCycleId: expired.rowKey};
+    const fields = [...Object.keys(contact), 'snoozeUntil'];
+    const foreign = appointment('foreign', 'camila', 'lashes', -1, {empresaId: 'salon-b'});
+    await doc('appointment/foreign').set(foreign);
+    assert.equal((await fetch(`${base}/appointment/foreign`, {headers: {Authorization: auth(company)}})).status, 403);
+    await commit([write('appointment/foreign', {status: 'Cancelado'})], 403);
+    await commit([write(path, contact, fields)], 403, 'salon-b');
+    assert.equal((await fetch(`${base}/${path}`, {headers: {Authorization: auth('salon-b')}})).status, 403);
+    await commit([write(path, {...contact, pauseCycleId: 'older'}, fields)], 403);
+    await commit([write(path, {...contact, dueAt: time(60)}, [...fields, 'dueAt'])], 403);
+    await commit([write(path, {...contact, nextProcessAt: time(30)}, fields)], 403);
+    await commit([write(path, contact, fields)]);
+    assert.equal((await cycle('camila')).nextProcessAt.toMillis(), time(7).toMillis());
+    await commit([write(path, {state: 'snoozed', snoozeUntil: time(11), nextProcessAt: time(11),
+      pauseCycleId: expired.rowKey})]);
+    assert.equal((await cycle('camila')).dueAt.toMillis(), time(-5).toMillis());
+    await commit([write(path, {state: 'snoozed', snoozeUntil: time(-1), nextProcessAt: time(-1),
+      pauseCycleId: expired.rowKey})], 403);
+  });
+
+  await t.test('configuração prospectiva, geração de desativação e pagamento protegido', async () => {
+    await commit([write('service/lashes', {returnIntervalDays: 21})]);
+    assert.equal((await cycle('camila')).dueAt.toMillis(), time(-5).toMillis());
+    await commit([write('service/lashes', {}, ['returnIntervalDays'])], 403);
+    await commit([write('service/lashes', {returnGeneration: 1}, ['returnIntervalDays', 'returnGeneration'])]);
+    assert.equal((await doc('service/lashes').get()).get('returnGeneration'), 1);
+    await functions.processarRetornosDiarios.run({});
+    assert.equal((await cycle('bia')).state, 'disabled');
+    await commit([write('service/lashes', {returnIntervalDays: 21})]);
+    assert.notEqual((await cycle('camila')).serviceGeneration, (await doc('service/lashes').get()).get('returnGeneration'));
+    await commit([write('appointment/next-cycle', {status: 'Concluído', total: 0, paymentDate: time(0)})], 403);
+    await complete(next, {paymentDate: time(0)});
+    assert.equal((await cycle('camila')).dueAt.toMillis(), time(20).toMillis());
+    assert.equal((await cycle('camila')).contactedAt, null);
+    assert.equal((await cycle('camila')).snoozeUntil, null);
+    assert.equal((await cycle('camila')).serviceGeneration, 1);
+    assert.equal((await doc('appointment/next-cycle').get()).get('returnDate').toMillis(), time(50).toMillis());
+    await commit([write('appointment/next-cycle', {paymentDate: time(1)})], 403);
+  });
+
+  await t.test('rotina pagina elegíveis, respeita agendamento e não regrava pendência', async () => {
+    const batch = db.batch();
+    for (let index = 0; index < 105; index++) {
+      const row = appointment(`page-${index}`, `page-${index}`, 'nails', -20);
+      batch.set(doc(pathFor(row.customerId, 'nails')), projection(row, config('nails', 15)));
+    }
+    batch.set(doc('appointment/booked'), appointment('booked', 'page-0', 'nails', 5));
+    const notDue = appointment('not-due', 'page-later', 'nails', 1);
+    batch.set(doc(pathFor(notDue.customerId, 'nails')), projection(notDue, config('nails', 15)));
     await batch.commit();
     await functions.processarRetornosDiarios.run({});
-    assert.equal((await collection.where('empresaId', '==', 'salon-b')
-      .where('state', '==', 'pending').get()).size, 105);
-    assert.equal((await collection.doc('not-yet-eligible').get()).get('state'), 'booked');
+    const pending = await db.collection('smartReturn').where('state', '==', 'pending').get();
+    assert.equal(pending.docs.filter((row) => row.get('customerId').startsWith('page-')).length, 104);
+    assert.equal((await cycle('page-0', 'nails')).state, 'booked');
+    assert.equal((await cycle('page-0', 'nails')).nextProcessAt.toMillis(), time(5).toMillis());
+    assert.equal((await cycle('page-later', 'nails')).state, 'scheduled');
+    const processed = await doc(pathFor('page-1', 'nails')).get();
+    await functions.processarRetornosDiarios.run({});
+    assert.ok((await doc(pathFor('page-1', 'nails')).get()).updateTime.isEqual(processed.updateTime));
   });
 
-  await t.test('horários de trabalho, concorrência e repetição da reserva', async () => {
-    const start = now + 35 * DAY;
-    assert.equal((await reserve('closed-time', 'camila', 'lashes', 'closed', start)).code, 'unavailable');
+  await t.test('expiração pós-contato e adiamento e proteção transacional original', async () => {
+    await doc(pathFor('page-1', 'nails')).update({
+      state: 'contacted', contactedAt: time(-7), nextProcessAt: time(0),
+    });
+    await doc(pathFor('page-2', 'nails')).update({
+      state: 'snoozed', snoozeUntil: time(0), nextProcessAt: time(0),
+    });
+    await functions.processarRetornosDiarios.run({});
+    for (const customer of ['page-1', 'page-2']) {
+      const current = await cycle(customer, 'nails');
+      assert.equal(current.state, 'pending');
+      assert.equal(current.nextProcessAt, null);
+    }
+    const start = time(35).toMillis();
+    assert.equal((await reserve('closed-time', 'camila', 'closed', start)).code, 'unavailable');
     const attempts = await Promise.all([
-      reserve('race-a', 'camila', 'lashes', 'ana', start),
-      reserve('race-b', 'bia', 'lashes', 'ana', start),
+      reserve('race-a', 'camila', 'ana', start), reserve('race-b', 'rival', 'ana', start),
     ]);
-    assert.deepEqual(attempts.map((x) => x.code).sort(), ['saved', 'unavailable']);
-    const [id, customer] = attempts[0].code === 'saved' ? ['race-a', 'camila'] : ['race-b', 'bia'];
-    assert.equal((await reserve(id, customer, 'lashes', 'ana', start)).code, 'saved');
-    assert.equal((await doc('appointment', id).get()).get('returnDate'), undefined);
+    assert.deepEqual(attempts.map((result) => result.code).sort(), ['saved', 'unavailable']);
+    const [id, customer] = attempts[0].code === 'saved' ? ['race-a', 'camila'] : ['race-b', 'rival'];
+    assert.equal((await reserve(id, customer, 'ana', start)).code, 'saved');
   });
 });

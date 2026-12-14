@@ -17,8 +17,9 @@ service cloud.firestore {
     }
 
     function canReadLegacyOrTenant() {
-      // Accept the old ownerId query and the new empresaId query.
-      return signedInAs(resource.data.ownerId) || canReadTenant();
+      // ownerId only identifies documents that predate the salon field.
+      return resource.data.get('empresaId', null) == null
+        ? signedInAs(resource.data.get('ownerId', null)) : canReadTenant();
     }
 
     function canCreateLegacy() {
@@ -57,24 +58,110 @@ service cloud.firestore {
       return days == null || days == '' || (days is int && days >= 0);
     }
 
+    function enabledService(data, empresaId) {
+      let days = data.get('returnIntervalDays', 0);
+      return data.empresaId == empresaId && data.get('active', true) != false
+        && days is int && days > 0;
+    }
+
+    function validGeneration(before, after) {
+      let old = before.get('returnGeneration', 0);
+      let next = after.get('returnGeneration', 0);
+      return next is int && (
+        (next == old && (!enabledService(before, before.empresaId)
+          || enabledService(after, before.empresaId)))
+        || (next == old + 1 && !enabledService(after, before.empresaId))
+      );
+    }
+
+    function pairId(data) {
+      return data.empresaId + '~' + data.customerId + '~' + data.servicoId;
+    }
+
+    function pairKeys(data) {
+      return nonempty(data.empresaId) && data.empresaId.split('~').size() == 1
+        && nonempty(data.customerId) && data.customerId.split('~').size() == 1
+        && nonempty(data.servicoId) && data.servicoId.split('~').size() == 1;
+    }
+
+    function servicePath(data) {
+      return /databases/$(database)/documents/service/$(data.servicoId);
+    }
+
+    function projectionPath(data) {
+      return /databases/$(database)/documents/smartReturn/$(pairId(data));
+    }
+
+    function appointmentPath(id) {
+      return /databases/$(database)/documents/appointment/$(id);
+    }
+
+    function requiresProjection(data) {
+      return pairKeys(data) && data.start is timestamp && data.start <= request.time
+        && existsAfter(servicePath(data)) && enabledService(getAfter(servicePath(data)).data, data.empresaId);
+    }
+
+    function hasCurrentProjection(data, id) {
+      let path = projectionPath(data);
+      return existsAfter(path) && getAfter(path).data.lastStart >= data.start
+        && (getAfter(path).data.lastAppointmentId == id ||
+          (exists(path) && get(path).data.lastStart >= data.start));
+    }
+
+    function cycleStartsFromAppointment(data, id) {
+      let source = appointmentPath(data.lastAppointmentId);
+      let appointment = getAfter(source).data;
+      let config = getAfter(servicePath(data)).data;
+      return data.keys().hasOnly(['returnId', 'empresaId', 'customerId', 'servicoId',
+          'lastAppointmentId', 'lastStart', 'customerName', 'serviceName',
+          'professionalId', 'professionalName', 'serviceGeneration', 'dueAt',
+          'contactedAt', 'snoozeUntil', 'nextProcessAt', 'state', 'pauseCycleId'])
+        && get(source).data.status == 'Marcado' && appointment.status == 'Concluído'
+        && appointment.start <= request.time
+        && data.empresaId == appointment.empresaId && data.customerId == appointment.customerId
+        && data.servicoId == appointment.servicoId && id == pairId(appointment)
+        && data.returnId == id && appointment.start == data.lastStart
+        && data.customerName == appointment.get('customer', '')
+        && data.professionalId == appointment.get('profissionalId', '')
+        && data.professionalName == appointment.get('profissionalNome', '')
+        && enabledService(config, data.empresaId) && data.serviceName == config.name
+        && data.serviceGeneration == config.get('returnGeneration', 0)
+        && data.dueAt == appointment.start + duration.value(config.returnIntervalDays, 'd')
+        && data.nextProcessAt == data.dueAt && data.state == 'scheduled'
+        && data.contactedAt == null && data.snoozeUntil == null && data.pauseCycleId == null;
+    }
+
+    function validPause(before, after) {
+      let config = get(servicePath(before)).data;
+      return enabledService(config, before.empresaId)
+        && before.serviceGeneration == config.get('returnGeneration', 0)
+        && after.pauseCycleId == before.lastAppointmentId
+        && after.diff(before).affectedKeys().hasOnly([
+          'contactedAt', 'snoozeUntil', 'nextProcessAt', 'pauseCycleId', 'state'
+        ])
+        && (
+          (after.state == 'contacted' && after.get('snoozeUntil', null) == null
+            && after.contactedAt is timestamp
+            && after.contactedAt >= request.time - duration.value(5, 'm')
+            && after.contactedAt <= request.time + duration.value(5, 'm')
+            && after.nextProcessAt == after.contactedAt + duration.value(7, 'd'))
+          || (after.state == 'snoozed' && after.get('contactedAt', null) == before.get('contactedAt', null)
+            && after.snoozeUntil is timestamp && after.snoozeUntil > request.time
+            && after.nextProcessAt == after.snoozeUntil)
+        );
+    }
+
     match /smartReturn/{id} {
-      allow read: if canReadTenant();
-      allow write: if false;
-    }
-
-    function belongsToSalon(collection, id, empresaId) {
-      return nonempty(id)
-        && getAfter(/databases/$(database)/documents/$(collection)/$(id))
-            .data.empresaId == empresaId;
-    }
-
-    function validAppointment(data) {
-      return data.start is timestamp && data.end is timestamp && data.start < data.end
-        && data.durationMinutes is int && data.durationMinutes > 0
-        && data.total is number && data.total >= 0
-        && belongsToSalon('customer', data.customerId, data.empresaId)
-        && belongsToSalon('service', data.servicoId, data.empresaId)
-        && belongsToSalon('profissional', data.profissionalId, data.empresaId);
+      allow get: if request.auth != null && (
+        (id.split('~').size() == 3 && id.split('~')[0] == request.auth.uid) || canReadTenant());
+      allow list: if canReadTenant();
+      allow create: if canCreateInTenant() && cycleStartsFromAppointment(request.resource.data, id);
+      allow update: if canUpdateInTenant() && (
+        validPause(resource.data, request.resource.data) ||
+        (request.resource.data.lastStart > resource.data.lastStart
+          && cycleStartsFromAppointment(request.resource.data, id))
+      );
+      allow delete: if false;
     }
 
     match /users/{uid} {
@@ -107,15 +194,19 @@ service cloud.firestore {
     }
 
     match /service/{id} {
-      allow read: if canReadLegacyOrTenant();
+      allow get: if request.auth != null && (!exists(/databases/$(database)/documents/service/$(id))
+        || canReadLegacyOrTenant());
+      allow list: if canReadLegacyOrTenant();
       allow create: if (canCreateLegacy() && validReturnInterval(request.resource.data))
         || (matchingTenantOwner(request.resource.data) && canCreateInTenant()
         && request.resource.data.rowKey == id
+        && request.resource.data.get('returnGeneration', 0) == 0
         && validService(request.resource.data));
       allow update: if canUpdateInTenant()
         && matchingTenantOwner(request.resource.data)
         && request.resource.data.ownerId == resource.data.ownerId
         && request.resource.data.rowKey == resource.data.rowKey
+        && validGeneration(resource.data, request.resource.data)
         && validService(request.resource.data);
     }
 
@@ -129,11 +220,6 @@ service cloud.firestore {
         && nonempty(request.resource.data.nome);
     }
 
-    function protectedBackendFields() {
-      return ['whatsappVersion', 'whatsappConfirmation', 'whatsappInitialStatus', 'whatsappReminderStatus',
-        'smartReturnSync', 'smartReturnOutcome'];
-    }
-
     match /whatsappConfig/{id} {
       allow read, write: if false;
     }
@@ -142,16 +228,27 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    function validOutcome(before, after, id) {
+      let fields = after.diff(before).affectedKeys();
+      return before.get('paymentDate', null) == null
+        && fields.hasOnly(['status', 'paymentDate'])
+        && (
+          (before.status == 'Marcado' && after.status in ['Concluído', 'Cancelado', 'Falta']
+            && (after.get('paymentDate', null) == null ||
+              (after.status == 'Concluído' && after.paymentDate is timestamp
+                && before.total is number && before.total >= 0))
+            && (after.status != 'Concluído' || !requiresProjection(before)
+              || hasCurrentProjection(before, id)))
+          || (before.status == 'Concluído' && after.status == 'Concluído'
+            && after.paymentDate is timestamp && before.total is number && before.total >= 0)
+        );
+    }
+
     match /appointment/{id} {
       allow read: if canReadLegacyOrTenant();
-      allow create: if !request.resource.data.keys().hasAny(protectedBackendFields())
-        && (canCreateLegacy()
-          || (matchingTenantOwner(request.resource.data) && canCreateInTenant()
-            && validAppointment(request.resource.data)));
+      allow create, delete: if false;
       allow update: if canUpdateInTenant()
-        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(protectedBackendFields())
-        && matchingTenantOwner(request.resource.data)
-        && request.resource.data.ownerId == resource.data.ownerId && validAppointment(request.resource.data);
+        && validOutcome(resource.data, request.resource.data, id);
     }
   }
 }
