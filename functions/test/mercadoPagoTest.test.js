@@ -95,7 +95,7 @@ after(() => app.delete());
 test('Checkout e acesso de assinaturas Mercado Pago em ambiente isolado', async (t) => {
   const tenantDoc = (uid) => db.collection('mercadoPagoTestTenants').doc(uid);
   const companyDoc = (uid) => db.collection('empresa').doc(uid);
-  for (const uid of [pro, team, outside, badOwner, 'mp-lost']) {
+  for (const uid of [pro, team, outside, badOwner, 'mp-lost', 'mp-no-version']) {
     await companyDoc(uid).set({proprietariaUid: uid === badOwner ? outside : uid});
     if (uid !== outside) await tenantDoc(uid).set({enabled: true, testOnly: true,
       buyerId, buyerEmail: 'fixture@testuser.com'});
@@ -190,6 +190,41 @@ test('Checkout e acesso de assinaturas Mercado Pago em ambiente isolado', async 
     assert.equal(effectivePlan(state, state.paidUntil.toMillis()), 'gratuito');
     assert.equal((await attempt(proSub.external_reference).collection('invoices').get()).size, 2);
     assert.deepEqual((await companyDoc(pro).get()).data(), {proprietariaUid: pro});
+  });
+
+  await t.test('last_modified ordena assinatura sem version e a cobrança independe da ordenação', async () => {
+    const checkout = await charge('mp-no-version', 'pro');
+    const sub = subscriptions.get(subIdFrom(checkout));
+    delete sub.version;
+    sub.status = 'authorized';
+    const approved = clock;
+    const paymentId = invoice(sub, '5301', approved, 'approved');
+    const fullInvoice = invoices.get('5301');
+    payments.get(paymentId).external_reference = sub.external_reference;
+    invoices.delete('5301');
+    await assert.rejects(event('payment', paymentId), /not yet correlated/);
+    invoices.set('5301', fullInvoice);
+
+    await assert.rejects(event('subscription_authorized_payment', '5301'), /ordering metadata/);
+    const granted = await access('mp-no-version').get();
+    assert.equal(granted.get('paidPlan'), 'pro');
+    assert.equal(granted.get('subscriptionStatus'), null);
+    sub.last_modified = new Date(++clock).toISOString();
+    await event('subscription_authorized_payment', '5301');
+    const reconciled = await access('mp-no-version').get();
+    assert.equal(reconciled.get('subscriptionStatus'), 'authorized');
+    assert.equal(reconciled.get('lastChargeStatus'), 'approved');
+    assert.ok(reconciled.get('paidUntil').isEqual(granted.get('paidUntil')));
+    await event('payment', paymentId);
+    assert.ok((await access('mp-no-version').get()).updateTime.isEqual(reconciled.updateTime));
+
+    sub.status = 'paused';
+    sub.last_modified = new Date(++clock).toISOString();
+    await event('subscription_preapproval', sub.id);
+    sub.status = 'authorized';
+    sub.last_modified = new Date(approved).toISOString();
+    await event('subscription_preapproval', sub.id);
+    assert.equal((await observe('mp-no-version')).subscriptionStatus, 'paused');
   });
 
   await t.test('Firestore proíbe edição do acesso e leitura entre empresas', async () => {

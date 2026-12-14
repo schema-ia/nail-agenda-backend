@@ -162,13 +162,21 @@ async function createSubscription({db, api, settings, now = Date.now}, request) 
 }
 
 function invoiceAndPayment(invoice, payment, subscription, attempt, now) {
-  if (!numberId(invoice?.id) || invoice.preapproval_id !== subscription.id ||
+  if (invoice?.currency_id == null || invoice.transaction_amount == null) {
+    throw new Error('Incomplete invoice terms');
+  }
+  if (!numberId(invoice.id) || invoice.preapproval_id !== subscription.id ||
       (invoice.external_reference && invoice.external_reference !== subscription.external_reference) ||
       invoice.currency_id !== currency || cents(invoice.transaction_amount) !== attempt.amountCents) return null;
   const debit = time(invoice.debit_date);
   const modified = time(invoice.last_modified);
-  if (!Number.isFinite(debit) || !Number.isFinite(modified)) return null;
+  if (!Number.isFinite(debit) || !Number.isFinite(modified)) throw new Error('Incomplete invoice dates');
   if (!payment) return {debit, modified, status: invoice.payment?.status ?? invoice.status};
+  if (payment.currency_id == null || payment.transaction_amount == null ||
+      payment.collector_id == null || payment.payer?.id == null || payment.status == null ||
+      (payment.status === 'approved' && (payment.captured == null || !Number.isFinite(time(payment.date_approved))))) {
+    throw new Error('Incomplete payment details');
+  }
   const paymentId = numberId(payment.id);
   if (!paymentId || paymentId !== numberId(invoice.payment?.id) ||
       payment.currency_id !== currency || cents(payment.transaction_amount) !== attempt.amountCents ||
@@ -184,13 +192,46 @@ function invoiceAndPayment(invoice, payment, subscription, attempt, now) {
   };
 }
 
+function subscriptionOrder(subscription, attempt) {
+  const modified = time(subscription.last_modified);
+  const version = subscription.version;
+  const hasModified = Number.isFinite(modified);
+  const hasVersion = Number.isSafeInteger(version) && version >= 0;
+  const previousModified = attempt.providerModifiedAt?.toMillis();
+  const previousVersion = attempt.providerVersion;
+  let newer;
+  if (hasModified && previousModified != null) {
+    newer = modified > previousModified ||
+      (modified === previousModified && hasVersion && previousVersion != null && version > previousVersion);
+  } else if (hasVersion && previousVersion != null) {
+    newer = version > previousVersion;
+  } else if (hasModified || (hasVersion && previousModified == null)) {
+    newer = true;
+  } else {
+    return null;
+  }
+  if (!newer || (attempt.status === 'cancelled' && subscription.status !== 'cancelled')) return {};
+  return {
+    ...(hasVersion && {providerVersion: version}),
+    ...(hasModified && {providerModifiedAt: stamp(modified)}),
+  };
+}
+
 async function applyEvent(db, settings, seller, subscription, invoice, payment, now) {
   const external = subscription?.external_reference;
   if (typeof external !== 'string' || !/^schema-test-[a-f0-9-]{36}$/.test(external)) return;
   const ref = db.collection('mercadoPagoTestAttempts').doc(external);
-  await db.runTransaction(async (tx) => {
+  const needsRetry = await db.runTransaction(async (tx) => {
     const attempt = (await tx.get(ref)).data();
-    if (!attempt || !validSubscription(subscription, attempt, external, settings, seller)) return;
+    if (!attempt) return;
+    const terms = subscription.auto_recurring;
+    if (subscription.status == null || subscription.collector_id == null ||
+        subscription.application_id == null || (subscription.status !== 'pending' && subscription.payer_id == null) ||
+        terms?.frequency == null || terms.frequency_type == null ||
+        terms.currency_id == null || terms.transaction_amount == null) {
+      throw new Error('Incomplete subscription details');
+    }
+    if (!validSubscription(subscription, attempt, external, settings, seller)) return;
     const {tenant, company, access} = refs(db, attempt.empresaId);
     const [tenantRow, companyRow, accessRow] = await tx.getAll(tenant, company, access);
     const config = tenantRow.data();
@@ -198,9 +239,8 @@ async function applyEvent(db, settings, seller, subscription, invoice, payment, 
         numberId(config.buyerId) !== attempt.buyerId) return;
     const view = accessRow.data();
     const current = config.currentAttempt === external;
-    const version = subscription.version;
-    if (!Number.isSafeInteger(version) || version < 0) return;
-    const updateSubscription = attempt.providerVersion == null || version > attempt.providerVersion;
+    const order = subscriptionOrder(subscription, attempt);
+    const updateSubscription = order && Object.keys(order).length > 0;
 
     const charge = invoice ? invoiceAndPayment(invoice, payment, subscription, attempt, now) : null;
     if (invoice && !charge) return;
@@ -212,22 +252,19 @@ async function applyEvent(db, settings, seller, subscription, invoice, payment, 
     const grant = charge?.approved && !oldInvoice?.granted && !oldPayment?.exists;
 
     const viewChanges = {};
+    if (current && (updateSubscription || charge) && view?.currentAttempt !== external) {
+      Object.assign(viewChanges, {
+        currentAttempt: external, requestedPlan: attempt.plan, subscriptionStatus: null,
+        lastChargeAt: null, lastChargeStatus: null, lastChargeModified: null,
+      });
+    }
     if (updateSubscription) {
       const link = checkoutUrl(subscription.init_point, subscription.id);
       tx.update(ref, {
-        subscriptionId: subscription.id, providerVersion: version, status: subscription.status,
+        subscriptionId: subscription.id, ...order, status: subscription.status,
         ...(subscription.status === 'pending' && link && {checkoutUrl: link}),
       });
-      if (current) {
-        viewChanges.subscriptionStatus = subscription.status;
-        viewChanges.requestedPlan = attempt.plan;
-        if (view?.currentAttempt !== external) {
-          viewChanges.currentAttempt = external;
-          viewChanges.lastChargeAt = null;
-          viewChanges.lastChargeStatus = null;
-          viewChanges.lastChargeModified = null;
-        }
-      }
+      if (current) viewChanges.subscriptionStatus = subscription.status;
     }
     if (invoiceRef && (grant || !oldInvoice || charge.modified > oldInvoice.modified)) {
       tx.set(invoiceRef, {
@@ -255,7 +292,11 @@ async function applyEvent(db, settings, seller, subscription, invoice, payment, 
     if (Object.keys(viewChanges).length) {
       tx.set(access, {...viewChanges, empresaId: attempt.empresaId, environment: 'test'}, {merge: true});
     }
+    return order === null;
   });
+  // A valid charge is applied independently. Retry only to reconcile missing
+  // subscription metadata, with the invoice and payment IDs still deduplicated.
+  if (needsRetry) throw new Error('Incomplete subscription ordering metadata');
 }
 
 async function handleEvent({db, api, settings, now = Date.now}, event) {
@@ -269,23 +310,36 @@ async function handleEvent({db, api, settings, now = Date.now}, event) {
   } else if (event.topic === 'subscription_authorized_payment') {
     if (!numberId(event.resource)) return;
     invoice = await api(`/authorized_payments/${event.resource}`);
-    if (numberId(invoice.id) !== event.resource) return;
+    if (numberId(invoice?.id) !== event.resource) throw new Error('Incomplete invoice lookup');
     subscriptionId = id(invoice.preapproval_id);
+    if (!subscriptionId) throw new Error('Invoice subscription unavailable');
     const paymentId = numberId(invoice.payment?.id);
+    if (invoice.payment?.status === 'approved' && !paymentId) throw new Error('Invoice payment unavailable');
     if (paymentId) payment = await api(`/v1/payments/${paymentId}`);
   } else if (event.topic === 'payment') {
     if (!numberId(event.resource)) return;
     payment = await api(`/v1/payments/${event.resource}`);
-    if (numberId(payment.id) !== event.resource || numberId(payment.collector_id) !== seller) return;
+    if (numberId(payment?.id) !== event.resource) throw new Error('Incomplete payment lookup');
+    if (numberId(payment.collector_id) !== seller) return;
     const invoices = await api(`/authorized_payments/search?payment_id=${event.resource}`);
     const matches = (invoices.results ?? []).filter(row => numberId(row.payment?.id) === event.resource);
-    if (matches.length !== 1 || !numberId(matches[0].id)) return;
-    invoice = await api(`/authorized_payments/${matches[0].id}`);
+    const invoiceId = matches.length === 1 && numberId(matches[0].id);
+    if (!invoiceId) {
+      const external = payment.external_reference;
+      if (typeof external === 'string' && /^schema-test-[a-f0-9-]{36}$/.test(external) &&
+          (await db.collection('mercadoPagoTestAttempts').doc(external).get()).exists) {
+        throw new Error('Subscription invoice not yet correlated');
+      }
+      return;
+    }
+    invoice = await api(`/authorized_payments/${invoiceId}`);
+    if (numberId(invoice?.id) !== invoiceId) throw new Error('Incomplete invoice lookup');
     subscriptionId = id(invoice.preapproval_id);
+    if (!subscriptionId) throw new Error('Invoice subscription unavailable');
   }
   if (!subscriptionId) return;
   const subscription = await api(`/preapproval/${subscriptionId}`);
-  if (subscription.id !== subscriptionId) return;
+  if (subscription?.id !== subscriptionId) throw new Error('Incomplete subscription lookup');
   await applyEvent(db, settings, seller, subscription, invoice, payment, now());
 }
 

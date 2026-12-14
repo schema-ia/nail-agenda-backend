@@ -1,6 +1,7 @@
 const {getFirestore} = require('firebase-admin/firestore');
 const {defineSecret, defineString} = require('firebase-functions/params');
 const {onCall, onRequest, HttpsError} = require('firebase-functions/v2/https');
+const {warn} = require('firebase-functions/logger');
 const {mercadoPago, validWebhook} = require('./provider');
 const {createSubscription, handleEvent} = require('./subscriptions');
 
@@ -44,7 +45,7 @@ exports.webhookMercadoPago = onRequest({...opts, secrets: [accessToken, webhookS
     await handleEvent(dependencies(), event);
     return response.status(200).end();
   } catch {
-    // Return a retryable status without logging credentials or provider payloads.
+    warn('Mercado Pago test event needs retry', {topic: event.topic});
     return response.status(503).end();
   }
 });
