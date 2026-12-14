@@ -49,9 +49,9 @@ function validSubscription(sub, attempt, ref, settings, seller) {
     cents(terms.transaction_amount) === attempt.amountCents && !terms.free_trial?.frequency;
 }
 
-function creationResult(plan, link = null) {
+function creationResult(plan, link = null, attemptId = null, chargeRevision = 0) {
   const {amountCents, professionals, monthlyBookings} = plans[plan];
-  return {environment: 'test', plan, currency, amountCents, professionals, monthlyBookings, checkoutUrl: link};
+  return {environment: 'test', plan, currency, amountCents, professionals, monthlyBookings, checkoutUrl: link, ...(attemptId && {attemptId, chargeRevision})};
 }
 
 function returnUrl(value) {
@@ -68,6 +68,9 @@ async function createSubscription({db, api, settings, now = Date.now}, request) 
   const empresaId = id(request.auth?.uid);
   if (!empresaId) throw new HttpsError('unauthenticated', 'Entre na conta de teste.');
   const operation = request.data?.operation;
+  if (operation === 'confirmCheckout' && Object.keys(request.data).length === 2 && id(request.data.attemptId)) {
+    return confirmCheckout(db, empresaId, request.data.attemptId, now);
+  }
   if (operation === 'finance') return loadFinance(db, empresaId, request.data, now());
   if (Object.keys(request.data ?? {}).length === 1 && ['status', 'details', 'cancel'].includes(operation)) {
     return manageSubscription({db, api, settings, now}, empresaId, operation);
@@ -114,7 +117,8 @@ async function createSubscription({db, api, settings, now = Date.now}, request) 
       if (current.plan === plan && current.status === 'pending' && current.checkoutUrl &&
           current.buyerId === numberId(config.buyerId) && current.sellerId === seller &&
           current.applicationId === numberId(settings.applicationId)) {
-        return {checkoutUrl: current.checkoutUrl};
+        return {checkoutUrl: current.checkoutUrl, attemptId: config.currentAttempt,
+          chargeRevision: accessRow.get('currentAttempt') === config.currentAttempt ? accessRow.get('lastChargeModified') : 0};
       }
       throw new HttpsError('already-exists', 'Já existe uma tentativa ou assinatura de teste para esta empresa.');
     }
@@ -130,7 +134,7 @@ async function createSubscription({db, api, settings, now = Date.now}, request) 
     tx.update(tenant, {currentAttempt: externalReference});
     return {...record, buyerEmail: config.buyerEmail};
   });
-  if (attempt.checkoutUrl) return creationResult(plan, attempt.checkoutUrl);
+  if (attempt.checkoutUrl) return creationResult(plan, attempt.checkoutUrl, attempt.attemptId, attempt.chargeRevision);
   try {
     const created = await api('/preapproval', {
       status: 'pending', reason: `Schema Agenda Teste - ${plan}`, external_reference: externalReference,
@@ -150,7 +154,7 @@ async function createSubscription({db, api, settings, now = Date.now}, request) 
       return previous.status;
     });
     if (status !== 'pending') throw new Error();
-    return creationResult(plan, link);
+    return creationResult(plan, link, externalReference);
   } catch {
     // A timeout can hide a successful POST. Keep the reservation until a signed
     // webhook links it or an operator reconciles it with the seller's test account.
@@ -193,6 +197,23 @@ async function loadFinance(db, uid, data, now) {
     }];
   });
   return {entries};
+}
+
+async function confirmCheckout(db, uid, attemptId, now) {
+  const {tenant, company, access} = refs(db, uid);
+  return db.runTransaction(async (tx) => {
+    const [config, salon, view] = await tx.getAll(tenant, company, access);
+    if (!validTenant(config.data(), salon.data(), uid)) {
+      throw new HttpsError('permission-denied', 'Empresa indisponível para testes de assinatura.');
+    }
+    const data = view.data();
+    const plan = effectivePlan(data, now());
+    if (config.get('currentAttempt') !== attemptId || data?.currentAttempt !== attemptId ||
+        data.paidAttempt !== attemptId || data.requestedPlan !== plan || plan === 'gratuito' ||
+        data.checkoutConfirmed === attemptId) return {confirmed: false};
+    tx.update(access, {checkoutConfirmed: attemptId});
+    return {confirmed: true};
+  });
 }
 
 async function manageSubscription({db, api, settings, now}, uid, operation) {
@@ -244,7 +265,11 @@ async function manageSubscription({db, api, settings, now}, uid, operation) {
       // The confirmed Firestore entitlement remains available if a forecast lookup fails.
     }
   }
+  const attemptId = activeAttempt?.empresaId === uid ? test.currentAttempt : null;
+  const lastChargeStatus = attemptId && view.get('currentAttempt') === attemptId ? view.get('lastChargeStatus') : null;
   return {effectivePlan: paidPlan, bookingProfessionalId, catalog: plans, usage, month: month.key, nextChargeAt,
+    attemptId, lastChargeStatus: lastChargeStatus ?? null,
+    chargeRevision: attemptId && view.get('currentAttempt') === attemptId ? view.get('lastChargeModified') ?? 0 : 0,
     paidUntil: view.get('paidUntil')?.toMillis() ?? null, testEnabled,
     subscriptionStatus: activeAttempt?.status ?? view.get('subscriptionStatus') ?? 'none',
     canCancel: Boolean(activeAttempt?.subscriptionId && ['authorized', 'paused', 'pending'].includes(activeAttempt.status))};
@@ -378,6 +403,7 @@ async function applyEvent(db, settings, seller, subscription, invoice, payment, 
       tx.create(paymentRef, {attempt: external, invoice: invoiceRef.id, paidUntil: stamp(end)});
       if (end > (view?.paidUntil?.toMillis() ?? 0)) {
         viewChanges.paidPlan = attempt.plan;
+        viewChanges.paidAttempt = external;
         viewChanges.paidFrom = stamp(charge.debit);
         viewChanges.paidUntil = stamp(end);
       }

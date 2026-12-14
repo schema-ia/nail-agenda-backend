@@ -5,6 +5,7 @@ const admin = require('firebase-admin');
 const {getFirestore} = require('firebase-admin/firestore');
 const {createSubscription, handleEvent, effectivePlan} = require('../mercadoPagoTest/subscriptions');
 const {validWebhook} = require('../mercadoPagoTest/provider');
+const {returnPage} = require('../mercadoPagoTest/returnPage');
 
 if (!/^127\.0\.0\.1:\d+$/.test(process.env.FIRESTORE_EMULATOR_HOST ?? '')) {
   throw new Error('Use a local Firestore emulator.');
@@ -35,6 +36,10 @@ const attempt = (alias) => db.collection('mercadoPagoTestAttempts').doc(alias);
 const access = (uid) => db.collection('mercadoPagoTestAccess').doc(uid);
 const observe = async (uid) => (await access(uid).get()).data();
 const event = (topic, resource) => handleEvent(backend, {topic, resource});
+const confirm = (uid, attemptId) => createSubscription(backend, {
+  auth: {uid}, data: {operation: 'confirmCheckout', attemptId},
+});
+const details = (uid) => createSubscription(backend, {auth: {uid}, data: {operation: 'details'}});
 const subIdFrom = (data) => new URL(data.checkoutUrl).searchParams.get('preapproval_id');
 
 async function api(path, data, requestId, method) {
@@ -131,6 +136,10 @@ test('Checkout e acesso de assinaturas Mercado Pago em ambiente isolado', async 
     assert.equal((await charge(pro, 'pro')).checkoutUrl, accepted.checkoutUrl);
     await assert.rejects(charge(pro, 'equipe'), {code: 'already-exists'});
     proSub = subscriptions.get(subIdFrom(accepted));
+    assert.equal(accepted.attemptId, proSub.external_reference);
+    assert.equal((await charge(pro, 'pro')).attemptId, accepted.attemptId);
+    assert.equal((await details(pro)).attemptId, accepted.attemptId);
+    assert.deepEqual(await confirm(pro, accepted.attemptId), {confirmed: false});
     const equipo = await charge(team, 'equipe');
     assert.equal(equipo.amountCents, 3990);
     assert.equal(equipo.professionals, null);
@@ -158,7 +167,10 @@ test('Checkout e acesso de assinaturas Mercado Pago em ambiente isolado', async 
     assert.equal(effectivePlan(await observe(pro), clock), 'gratuito');
     invoice(proSub, '5101', clock, 'rejected');
     await event('subscription_authorized_payment', '5101');
-    assert.equal((await observe(pro)).lastChargeStatus, 'rejected');
+    const rejectedDetails = await details(pro);
+    assert.equal(rejectedDetails.lastChargeStatus, 'rejected');
+    assert.equal(rejectedDetails.chargeRevision, Number(clock));
+    assert.deepEqual(await confirm(pro, proSub.external_reference), {confirmed: false});
     assert.equal(effectivePlan(await observe(pro), clock), 'gratuito');
     const payment = invoice(proSub, '5101', clock, 'approved', ++clock);
     payments.get(payment).transaction_amount = 1;
@@ -174,6 +186,18 @@ test('Checkout e acesso de assinaturas Mercado Pago em ambiente isolado', async 
     teamSub.version++;
     await event('payment', teamPayment);
     assert.equal(effectivePlan(await observe(team), clock), 'equipe');
+  });
+
+  await t.test('confirmação única após pagamento, inclusive em duas abas simultâneas', async () => {
+    const ref = proSub.external_reference;
+    await assert.rejects(confirm(outside, ref), {code: 'permission-denied'});
+    assert.deepEqual(await confirm(team, ref), {confirmed: false});
+    await assert.rejects(charge(pro, 'equipe'), {code: 'already-exists'});
+    assert.equal((await details(pro)).lastChargeStatus, 'approved');
+    const outcomes = await Promise.all([confirm(pro, ref), confirm(pro, ref)]);
+    assert.deepEqual(outcomes.map(v => v.confirmed).sort(), [false, true]);
+    assert.deepEqual(await confirm(pro, ref), {confirmed: false});
+    assert.deepEqual(await confirm(team, teamSub.external_reference), {confirmed: true});
   });
 
   await t.test('cancelamento da renovação mantém o Equipe pago até o vencimento', async () => {
@@ -277,4 +301,29 @@ test('Checkout e acesso de assinaturas Mercado Pago em ambiente isolado', async 
     request.body.data.id = 'aa2';
     assert.equal(validWebhook(request, secret), null);
   });
+});
+
+
+test('Página de retorno usa uma URL configurada ou mostra orientação sem confirmar o pagamento', () => {
+  const response = () => ({
+    headers: {}, set(name, value) { Object.assign(this.headers, typeof name === 'string' ? {[name]: value} : name); return this; },
+    type(mime) { this.mime = mime; return this; },
+    send(html) { this.html = html; return this; },
+    redirect(code, url) { this.code = code; this.url = url; return this; },
+  });
+  for (const url of ['', 'javascript:alert(1)', 'http://app.example/planos',
+    'https://user@app.example/planos', 'https://app.example/checkout']) {
+    const result = returnPage(response(), url);
+    assert.equal(result.mime, 'html');
+    assert.match(result.html, /Volte para a Schema Agenda/);
+    assert.match(result.html, /Voltar ao aplicativo/);
+    assert.match(result.headers['Content-Security-Policy'], /script-src 'sha256-/);
+    assert.equal(result.headers['Cache-Control'], 'no-store');
+    assert.doesNotMatch(result.html, /cloudfunctions\.net/);
+  }
+  const target = 'https://app.example/session/#/planos';
+  const result = returnPage(response(), target);
+  assert.equal(result.code, 303);
+  assert.equal(result.url, target);
+  assert.equal(result.headers['Referrer-Policy'], 'no-referrer');
 });

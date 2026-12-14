@@ -4,6 +4,7 @@ const {onCall, onRequest, HttpsError} = require('firebase-functions/v2/https');
 const {warn} = require('firebase-functions/logger');
 const {mercadoPago, validWebhook} = require('./provider');
 const {createSubscription, handleEvent} = require('./subscriptions');
+const {returnPage} = require('./returnPage');
 
 const accessToken = defineSecret('MERCADOPAGO_TEST_ACCESS_TOKEN');
 const webhookSecret = defineSecret('MERCADOPAGO_TEST_WEBHOOK_SECRET');
@@ -32,14 +33,7 @@ exports.criarAssinatura = onCall({...opts, secrets: [accessToken]}, async (reque
 
 exports.webhookMercadoPago = onRequest({...opts, secrets: [accessToken, webhookSecret]}, async (request, response) => {
   if (request.method === 'GET' && request.path === '/retorno') {
-    response.set('Cache-Control', 'no-store');
-    const destination = URL.parse(appReturnUrl.value());
-    if (destination?.protocol === 'https:' && !destination.username && !destination.password) {
-      return response.redirect(303, destination.href);
-    }
-    return response.type('text/plain').send(
-      'Schema Agenda Teste. O retorno do checkout não confirma o pagamento. A confirmação é feita pela integração.',
-    );
+    return returnPage(response, appReturnUrl.value());
   }
   if (request.method !== 'POST') return response.status(405).end();
   const event = validWebhook(request, webhookSecret.value().trim());
