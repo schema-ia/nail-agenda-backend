@@ -29,6 +29,11 @@ exports.criarAssinatura = onCall({...opts, secrets: [accessToken]}, async (reque
 });
 
 exports.webhookMercadoPago = onRequest({...opts, secrets: [accessToken, webhookSecret]}, async (request, response) => {
+  if (request.method === 'GET' && request.path === '/retorno') {
+    return response.set('Cache-Control', 'no-store').type('text/plain').send(
+      'Schema Agenda Teste. O retorno do checkout não confirma o pagamento. A confirmação é feita pela integração.',
+    );
+  }
   if (request.method !== 'POST') return response.status(405).end();
   const event = validWebhook(request, webhookSecret.value().trim());
   if (!event) return response.status(401).end();
