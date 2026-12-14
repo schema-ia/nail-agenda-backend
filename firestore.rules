@@ -58,6 +58,29 @@ service cloud.firestore {
       return days == null || days == '' || (days is int && days >= 0);
     }
 
+    function paidEntitlement(empresaId) {
+      let path = /databases/$(database)/documents/mercadoPagoTestAccess/$(empresaId);
+      return exists(path) && get(path).data.environment == 'test'
+        && get(path).data.paidFrom <= request.time && request.time < get(path).data.paidUntil;
+    }
+
+    function paidFeature(empresaId) {
+      return paidEntitlement(empresaId) &&
+        get(/databases/$(database)/documents/mercadoPagoTestAccess/$(empresaId)).data.paidPlan in ['pro', 'equipe'];
+    }
+
+    function teamPlan(empresaId) {
+      return paidEntitlement(empresaId) &&
+        get(/databases/$(database)/documents/mercadoPagoTestAccess/$(empresaId)).data.paidPlan == 'equipe';
+    }
+
+    function validBookingProfessional(before, after, empresaId) {
+      let id = after.get('bookingProfessionalId', empresaId);
+      return id == before.get('bookingProfessionalId', empresaId) ||
+        (nonempty(id) &&
+          getAfter(/databases/$(database)/documents/profissional/$(id)).data.empresaId == empresaId);
+    }
+
     function enabledService(data, empresaId) {
       let days = data.get('returnIntervalDays', 0);
       return data.empresaId == empresaId && data.get('active', true) != false
@@ -97,7 +120,7 @@ service cloud.firestore {
     }
 
     function requiresProjection(data) {
-      return pairKeys(data) && data.start is timestamp && data.start <= request.time
+      return paidFeature(data.empresaId) && pairKeys(data) && data.start is timestamp && data.start <= request.time
         && existsAfter(servicePath(data)) && enabledService(getAfter(servicePath(data)).data, data.empresaId);
     }
 
@@ -153,10 +176,11 @@ service cloud.firestore {
 
     match /smartReturn/{id} {
       allow get: if request.auth != null && (
-        (id.split('~').size() == 3 && id.split('~')[0] == request.auth.uid) || canReadTenant());
-      allow list: if canReadTenant();
-      allow create: if canCreateInTenant() && cycleStartsFromAppointment(request.resource.data, id);
-      allow update: if canUpdateInTenant() && (
+        (id.split('~').size() == 3 && id.split('~')[0] == request.auth.uid) || canReadTenant())
+        && paidFeature(request.auth.uid);
+      allow list: if canReadTenant() && paidFeature(request.auth.uid);
+      allow create: if canCreateInTenant() && paidFeature(request.auth.uid) && cycleStartsFromAppointment(request.resource.data, id);
+      allow update: if canUpdateInTenant() && paidFeature(request.auth.uid) && (
         validPause(resource.data, request.resource.data) ||
         (request.resource.data.lastStart > resource.data.lastStart
           && cycleStartsFromAppointment(request.resource.data, id))
@@ -168,15 +192,23 @@ service cloud.firestore {
       allow read, create, update, delete: if signedInAs(uid);
     }
 
+    function billingFields() {
+      return ['plan', 'paidPlan', 'effectivePlan', 'paidFrom', 'paidUntil', 'subscriptionStatus'];
+    }
+
     match /empresa/{id} {
       allow get: if signedInAs(id);
       allow list: if signedInAs(resource.data.proprietariaUid);
       allow create: if signedInAs(id)
         && request.resource.data.proprietariaUid == id
+        && !request.resource.data.keys().hasAny(billingFields())
+        && request.resource.data.get('bookingProfessionalId', id) == id
         && nonempty(request.resource.data.nome);
       allow update: if signedInAs(id)
         && resource.data.proprietariaUid == id
         && request.resource.data.proprietariaUid == id
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(billingFields())
+        && validBookingProfessional(resource.data, request.resource.data, id)
         && nonempty(request.resource.data.nome);
     }
 
@@ -214,10 +246,19 @@ service cloud.firestore {
       allow read: if canReadTenant();
       allow create: if canCreateInTenant()
         && request.resource.data.rowKey == id
-        && nonempty(request.resource.data.nome);
+        && nonempty(request.resource.data.nome)
+        && (id == request.resource.data.empresaId || teamPlan(request.auth.uid));
       allow update: if canUpdateInTenant()
         && request.resource.data.rowKey == resource.data.rowKey
-        && nonempty(request.resource.data.nome);
+        && nonempty(request.resource.data.nome)
+        && (resource.data.get('bookingDisabled', false) != true || request.resource.data.get('bookingDisabled', false) == true
+          || teamPlan(request.auth.uid)
+          || getAfter(/databases/$(database)/documents/empresa/$(request.auth.uid))
+            .data.get('bookingProfessionalId', request.auth.uid) == id);
+    }
+
+    match /empresa/{empresaId}/bookingMonths/{month} {
+      allow read, write: if false;
     }
 
     match /whatsappConfig/{id} {

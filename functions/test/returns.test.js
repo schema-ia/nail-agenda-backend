@@ -102,6 +102,7 @@ after(async () => admin.app().delete());
 test('Retorno Inteligente e reservas com gravações do aplicativo', async (t) => {
   assert.deepEqual(Object.keys(functions).sort(), ['criarAssinatura', 'processarRetornosDiarios', 'reserveAppointment', 'webhookMercadoPago']);
   const batch = db.batch();
+  batch.set(doc(`mercadoPagoTestAccess/${company}`), {environment: 'test', paidPlan: 'equipe', paidFrom: time(-1), paidUntil: time(1)});
   for (const uid of [company, 'salon-b']) batch.set(doc(`empresa/${uid}`), {proprietariaUid: uid});
   for (const id of ['camila', 'bia', 'clara', 'diana', 'rival']) {
     batch.set(doc(`customer/${id}`), {empresaId: company, rowKey: id, name: id});

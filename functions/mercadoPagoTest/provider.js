@@ -22,13 +22,14 @@ class ProviderError extends Error {
 }
 
 function mercadoPago(token, fetchImpl = fetch) {
-  return async (path, payload, requestId) => {
+  return async (path, payload, requestId, method = payload ? 'POST' : 'GET') => {
     if (!token) throw new ProviderError(401);
     const response = await fetchImpl(new URL(path, 'https://api.mercadopago.com'), {
-      method: payload ? 'POST' : 'GET',
+      method,
       headers: {
         Authorization: `Bearer ${token}`,
-        ...(payload && {'Content-Type': 'application/json', 'X-Idempotency-Key': requestId}),
+        ...(payload && {'Content-Type': 'application/json'}),
+        ...(requestId && {'X-Idempotency-Key': requestId}),
       },
       body: payload ? JSON.stringify(payload) : undefined,
       redirect: 'error',

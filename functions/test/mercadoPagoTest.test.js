@@ -37,7 +37,7 @@ const observe = async (uid) => (await access(uid).get()).data();
 const event = (topic, resource) => handleEvent(backend, {topic, resource});
 const subIdFrom = (data) => new URL(data.checkoutUrl).searchParams.get('preapproval_id');
 
-async function api(path, data) {
+async function api(path, data, requestId, method) {
   if (path === '/users/me') return {id: sellerId, site_id: 'MLB', tags: sandbox ? ['test_user'] : []};
   if (path === '/preapproval') {
     ++posts;
@@ -55,7 +55,15 @@ async function api(path, data) {
     if (loseResponse) throw new Error('Synthetic timeout after POST');
     return response;
   }
-  if (path.startsWith('/preapproval/')) return subscriptions.get(path.split('/').pop());
+  if (path.startsWith('/preapproval/')) {
+    const sub = subscriptions.get(path.split('/').pop());
+    if (method === 'PUT') {
+      assert.deepEqual(data, {status: 'cancelled'});
+      sub.status = 'cancelled';
+      ++sub.version;
+    }
+    return sub;
+  }
   if (path.startsWith('/authorized_payments/search?')) {
     const paymentId = path.split('=').pop();
     return {results: [...invoices.values()].filter(row => row.payment.id === paymentId)};
@@ -125,7 +133,7 @@ test('Checkout e acesso de assinaturas Mercado Pago em ambiente isolado', async 
     proSub = subscriptions.get(subIdFrom(accepted));
     const equipo = await charge(team, 'equipe');
     assert.equal(equipo.amountCents, 3990);
-    assert.equal(equipo.professionals, 5);
+    assert.equal(equipo.professionals, null);
     assert.equal(equipo.monthlyBookings, null);
     teamSub = subscriptions.get(subIdFrom(equipo));
     assert.equal(teamSub.auto_recurring.transaction_amount, 39.9);
@@ -166,6 +174,22 @@ test('Checkout e acesso de assinaturas Mercado Pago em ambiente isolado', async 
     teamSub.version++;
     await event('payment', teamPayment);
     assert.equal(effectivePlan(await observe(team), clock), 'equipe');
+  });
+
+  await t.test('cancelamento da renovação mantém o Equipe pago até o vencimento', async () => {
+    const before = await observe(team);
+    await assert.rejects(createSubscription(backend, {
+      auth: {uid: outside}, data: {operation: 'cancel'},
+    }), {code: 'permission-denied'});
+    assert.deepEqual(await createSubscription(backend, {
+      auth: {uid: team}, data: {operation: 'cancel'},
+    }), {subscriptionStatus: 'cancelled'});
+    await event('subscription_preapproval', teamSub.id);
+    const cancelled = await observe(team);
+    assert.equal(cancelled.subscriptionStatus, 'cancelled');
+    assert.ok(cancelled.paidUntil.isEqual(before.paidUntil));
+    assert.equal(effectivePlan(cancelled, clock), 'equipe');
+    assert.equal(effectivePlan(cancelled, cancelled.paidUntil.toMillis()), 'gratuito');
   });
 
   await t.test('renovação, duplicidade, pausa e cancelamento fora de ordem', async () => {

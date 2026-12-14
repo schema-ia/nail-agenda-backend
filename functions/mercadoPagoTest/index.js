@@ -10,6 +10,7 @@ const webhookSecret = defineSecret('MERCADOPAGO_TEST_WEBHOOK_SECRET');
 const sellerId = defineString('MERCADOPAGO_TEST_SELLER_ID', {default: ''});
 const applicationId = defineString('MERCADOPAGO_TEST_APPLICATION_ID', {default: ''});
 const backUrl = defineString('MERCADOPAGO_TEST_BACK_URL', {default: ''});
+const appReturnUrl = defineString('MERCADOPAGO_TEST_APP_PLANS_URL', {default: ''});
 const opts = {region: 'southamerica-east1', minInstances: 0, maxInstances: 3, timeoutSeconds: 60};
 
 function dependencies() {
@@ -31,7 +32,12 @@ exports.criarAssinatura = onCall({...opts, secrets: [accessToken]}, async (reque
 
 exports.webhookMercadoPago = onRequest({...opts, secrets: [accessToken, webhookSecret]}, async (request, response) => {
   if (request.method === 'GET' && request.path === '/retorno') {
-    return response.set('Cache-Control', 'no-store').type('text/plain').send(
+    response.set('Cache-Control', 'no-store');
+    const destination = URL.parse(appReturnUrl.value());
+    if (destination?.protocol === 'https:' && !destination.username && !destination.password) {
+      return response.redirect(303, destination.href);
+    }
+    return response.type('text/plain').send(
       'Schema Agenda Teste. O retorno do checkout não confirma o pagamento. A confirmação é feita pela integração.',
     );
   }

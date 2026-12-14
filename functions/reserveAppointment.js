@@ -3,6 +3,8 @@ const admin = require('firebase-admin');
 const {createHash} = require('node:crypto');
 const {getFirestore, Timestamp, FieldValue} = require('firebase-admin/firestore');
 
+const {plans, accessRef, effectivePlan, bookingMonth, bookingCount} = require('./commercialPlans');
+
 if (admin.apps.length === 0) admin.initializeApp();
 
 const unavailable = 'Horário indisponível para esta profissional. Escolha outro horário.';
@@ -151,6 +153,25 @@ exports.reserveAppointment = functions.region('southamerica-east1').https.onCall
         }
       }
 
+      const access = await transaction.get(accessRef(db, empresaId));
+      const plan = plans[effectivePlan(access.data(), Date.now())];
+      const selected = salonRecord.get('bookingProfessionalId') || empresaId;
+      if (!plan.team && profissionalId !== selected) {
+        return reply({code: 'professional-limit', message: 'Escolha a profissional disponível em Ajustes ou conheça o plano Equipe.'});
+      }
+      let monthlyLock;
+      if (plan.monthlyBookings != null) {
+        const month = bookingMonth(start.toMillis());
+        if (!before?.start || bookingMonth(before.start.toMillis()).key !== month.key) {
+          monthlyLock = salon.collection('bookingMonths').doc(month.key);
+          await transaction.get(monthlyLock);
+          const consumed = await transaction.get(bookingCount(db, empresaId, month, plan.monthlyBookings));
+          if (consumed.data().count >= plan.monthlyBookings) {
+            return reply({code: 'monthly-limit', message: 'Você atingiu os 30 agendamentos gratuitos deste mês. Continue agendando sem limites com o plano Pro.'});
+          }
+        }
+      }
+
       // Every reservation writes the professional's lock, including moves
       // between professionals. A competing transaction must observe that write.
       const professionalIds = new Set([profissionalId]);
@@ -173,6 +194,9 @@ exports.reserveAppointment = functions.region('southamerica-east1').https.onCall
         throw invalid('Selecione a cliente, o serviço e a profissional deste salão.');
       }
       const professional = professionals.docs[0].data();
+      if (professional.bookingDisabled === true) {
+        return reply({code: 'professional-limit', message: 'Esta profissional não está disponível para novos agendamentos.'});
+      }
       if (start.toMillis() <= Date.now()) {
         return reply({code: 'unavailable', message: 'Este horário já passou. Escolha outro horário.'});
       }
@@ -221,6 +245,7 @@ exports.reserveAppointment = functions.region('southamerica-east1').https.onCall
         transaction.create(newCustomerRef, {rowKey: newCustomerId, empresaId, ownerId: empresaId, name, whatsapp});
       }
       for (const lock of locks) transaction.set(lock, {updatedAt: FieldValue.serverTimestamp()});
+      if (monthlyLock) transaction.set(monthlyLock, {updatedAt: FieldValue.serverTimestamp()});
       if (reschedule) {
         transaction.update(reference, changes);
       } else {

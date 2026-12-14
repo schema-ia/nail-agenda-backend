@@ -67,9 +67,26 @@ A integração é exclusiva da aplicação **Schema Agenda Teste** do vendedor f
 Com o emulador Firestore limpo e as regras deste repositório, execute em Node.js 22:
 
 ```sh
-FIRESTORE_EMULATOR_HOST=127.0.0.1:8801 node --test functions/test/*.test.js
+FIRESTORE_EMULATOR_HOST=127.0.0.1:8801 node --test --test-concurrency=1 functions/test/*.test.js
 ```
 
 A suíte usa respostas simuladas do Mercado Pago e gravações reais no emulador. Ela cobre contratação dos planos, autorização sem pagamento, recusa, aprovação, renovação, pausa, cancelamento, eventos fora de ordem, duplicidade, tentativa de alterar valores ou acesso e isolamento entre empresas. Os cenários de reservas e Retorno Inteligente também são executados.
 
 Referências oficiais: [Teste de Assinaturas](https://www.mercadopago.com.br/developers/pt/docs/subscriptions/integration-test/payment-approval), [Checkout com pagamento pendente](https://www.mercadopago.com.br/developers/pt/docs/subscriptions/integration-configuration/subscription-no-associated-plan/pending-payments), [Notificações de Assinaturas](https://www.mercadopago.com.br/developers/pt/docs/subscriptions/subscription-notifications).
+
+## Planos comerciais no FlutterFlow
+
+O catálogo do backend vive em `functions/commercialPlans.js`. A fase atual aceita pagamentos apenas do vendedor fictício e das empresas administrativamente habilitadas no ambiente de testes. O horário do servidor e o período pago determinam o plano no momento de cada autorização. O cancelamento desliga a renovação e mantém o acesso até `paidUntil`. A partir desse instante, a empresa usa o Gratuito, preservando dados e históricos.
+
+- **Agenda.** `reserveAppointment` mantém as travas por profissional e usa uma trava adicional em `empresa/{id}/bookingMonths/{AAAA-MM}` quando uma reserva Gratuito entra no mês. A contagem transacional usa somente o índice `appointment(empresaId, status, start)`, limitado a 30 para autorizar novas vagas. A tela de planos usa a contagem completa do mês por agregação. Cancelamentos nativos mudam o resultado da consulta sem atualizar contadores. Reagendamentos no mesmo mês não consomem outra vaga. A agregação inclui agendamentos antigos com os estados elegíveis e dispensa migração ou rotina de zeragem.
+- **Equipe.** A disponibilidade efetiva no Gratuito e no Pro é de uma profissional por empresa. `empresa.bookingProfessionalId` guarda a escolha, com o cadastro do proprietário como padrão. As regras restringem criação e reativação e a reserva valida novamente o vínculo, a escolha e a disponibilidade. O Equipe mantém profissionais ilimitados. Ao perder o direito de equipe, os cadastros são preservados e o proprietário pode escolher qual profissional agenda.
+- **Recursos pagos.** O Financeiro valida o plano no servidor na mesma função autenticada que atende as assinaturas. Só o Equipe aceita filtro por profissional. As regras protegem os registros exclusivos do Retorno Inteligente e continuam permitindo as consultas ao histórico e transições de atendimentos já existentes. O proprietário continua podendo registrar um pagamento em um atendimento existente, que é distinto de acessar o painel financeiro.
+- **Meu plano.** A página consulta preços, data, situação e consumo pelo backend. A solicitação de cancelamento do checkout de teste usa a função existente e o webhook confirma a situação. Configure `MERCADOPAGO_TEST_APP_PLANS_URL` com o endereço HTTPS completo da rota `/planos` do aplicativo de teste. O retorno de checkout encaminha para essa página, que consulta os dados atuais, e o botão de atualização permite consultar novamente caso o webhook ainda não tenha terminado. Nenhum parâmetro do redirecionamento libera acesso.
+
+### Implantação e custo incremental
+
+A etapa futura exige revisão das regras do Firestore, verificação do índice composto `appointment(empresaId, status, start)` e implantação das mudanças nas funções existentes `reserveAppointment`, `criarAssinatura` e `webhookMercadoPago`. Não há função nova, Scheduler adicional ou cobrança real. Use o backend do GitHub como fonte para implantar as funções.
+
+Por transação bem-sucedida, a validação do plano acrescenta uma leitura de autorização. Para uma nova vaga no Gratuito, ou transferência para outro mês nesse plano, acrescenta também uma leitura e uma gravação da trava mensal, além da unidade de leitura da agregação limitada a 30. Isso dá cerca de **3 leituras e 1 gravação adicionais** no Gratuito com mudança de consumo e **1 leitura e nenhuma gravação adicional** em planos ilimitados ou reagendamento dentro do mesmo mês. Em uma tentativa recusada pela cota não há gravação da trava. A estimativa exclui retentativas e os custos já existentes de disponibilidade e reserva.
+
+Com Firestore e as regras do repositório no emulador, execute `FIRESTORE_EMULATOR_HOST=127.0.0.1:8809 node --test --test-concurrency=1 functions/test/*.test.js`. A suíte de planos inclui o histórico inicial de 29 atendimentos, a disputa pela última vaga, os estados cancelado e falta, mudanças de mês, planos pagos, vencimento, escolha da profissional ao reduzir de plano e negação de gravações diretas.
