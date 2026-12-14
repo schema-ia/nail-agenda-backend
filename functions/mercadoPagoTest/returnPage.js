@@ -37,8 +37,8 @@ function returnPage(response, configuredUrl) {
 <meta name="color-scheme" content="light dark">
 <title>Volte para a Schema Agenda</title>
 <style>
-  :root { color-scheme: light dark; --bg:#f8f6fc; --surface:#fff; --text:#262037; --muted:#554e66; --line:#e6e0f0; --accent:#7043b5; --button:#fff; --soft:#eee4fb; }
-  @media (prefers-color-scheme:dark) { :root { --bg:#1a1624; --surface:#262030; --text:#f6efff; --muted:#d4c9e2; --line:#463b56; --accent:#d9b9ff; --button:#29163e; --soft:#3d2a55; } }
+  :root { color-scheme: light dark; --bg:#fceefa; --surface:#fff; --text:#1b1d21; --muted:#65696e; --line:#eae2e9; --accent:#70306c; --button:#fafafa; --soft:#e8d3e6; }
+  @media (prefers-color-scheme:dark) { :root { --bg:#140c14; --surface:#1b1d20; --text:#f0f1f3; --muted:#9ba0a6; --line:#2c2f33; --accent:#dc95d5; --button:#111; --soft:#301f2f; } }
   * { box-sizing:border-box; }
   body { margin:0; min-height:100vh; min-height:100svh; display:grid; place-items:center; padding:20px; background:var(--bg); color:var(--text); font:1rem/1.55 system-ui,sans-serif; }
   main { width:min(100%,30rem); background:var(--surface); border:1px solid var(--line); border-radius:24px; padding:clamp(22px,6vw,36px); }
