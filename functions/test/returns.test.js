@@ -109,7 +109,7 @@ test('Retorno Inteligente e reservas com gravações do aplicativo', async (t) =
   }
   for (const id of ['ana', 'luz', 'closed']) {
     batch.set(doc(`profissional/${id}`), {empresaId: company, rowKey: id, nome: id,
-      ...(id === 'closed' ? {workWeekConfigured: true, workWeek: []} : {})});
+      workWeekConfigured: true, workWeek: id === 'closed' ? [] : Array.from({length: 7}, (_, i) => (i + 1) + '|0:1440')});
   }
   const config = (id, days) => ({empresaId: company, ownerId: company, rowKey: id,
     name: id, active: true, durationMinutes: 30, price: 50,

@@ -9,6 +9,7 @@ const {reserveAppointment} = require('../index');
 const {bookingMonth, bookingCount, plans, effectivePlan} = require('../commercialPlans');
 const {createSubscription} = require('../mercadoPagoTest/subscriptions');
 const db = getFirestore();
+const workWeek = Array.from({length: 7}, (_, i) => (i + 1) + '|0:1440');
 const now = Date.now();
 const uid = 'plan-quota-qa';
 const foreign = 'plan-isolation-qa';
@@ -53,9 +54,9 @@ test('Planos comerciais e consumo de reservas', async () => {
   const batch=db.batch();
   for(const empresa of [uid,foreign]){
     batch.set(db.doc('empresa/'+empresa),{proprietariaUid:empresa,nome:empresa});
-    batch.set(db.doc('profissional/'+empresa),{empresaId:empresa,rowKey:empresa,nome:'Proprietária'});
+    batch.set(db.doc('profissional/'+empresa),{empresaId:empresa,rowKey:empresa,nome:'Proprietária',workWeekConfigured:true,workWeek});
   }
-  batch.set(db.doc('profissional/'+extra),{empresaId:uid,rowKey:extra,nome:'Ana',bookingDisabled:true});
+  batch.set(db.doc('profissional/'+extra),{empresaId:uid,rowKey:extra,nome:'Ana',bookingDisabled:true,workWeekConfigured:true,workWeek});
   batch.set(db.doc('customer/'+customer),{empresaId:uid,rowKey:customer,name:'Cliente'});
   batch.set(db.doc('service/'+service),{empresaId:uid,rowKey:service,name:'Manicure'});
   for(let i=0;i<29;i++){

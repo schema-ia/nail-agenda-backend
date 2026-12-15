@@ -37,7 +37,6 @@ function scheduleEntry(entries, key) {
 function withinWorkHours(professional, startMillis, endMillis) {
   const start = salonTime(startMillis);
   const exception = scheduleEntry(professional.workExceptions, start.date);
-  if (!exception && professional.workWeekConfigured !== true) return true;
 
   const weekday = new Date(`${start.date}T00:00:00Z`).getUTCDay() || 7;
   const entry = exception ?? scheduleEntry(professional.workWeek, weekday);
@@ -45,10 +44,10 @@ function withinWorkHours(professional, startMillis, endMillis) {
   const last = salonTime(endMillis - 1);
   if (!entry || last.date !== start.date) return false;
   const ranges = [];
-  for (const range of entry.split('|').slice(1)) {
-    if (!/^\d{1,4}:\d{1,4}$/.test(range)) continue;
+  for (const range of entry.split('|').slice(1).filter(Boolean)) {
+    if (!/^\d{1,4}:\d{1,4}$/.test(range)) return false;
     const [from, until] = range.split(':').map(Number);
-    if (from >= until || until > 1440) continue;
+    if (from >= until || until > 1440 || from < (ranges.at(-1)?.[1] ?? 0)) return false;
     if (ranges.at(-1)?.[1] === from) ranges.at(-1)[1] = until;
     else ranges.push([from, until]);
   }
