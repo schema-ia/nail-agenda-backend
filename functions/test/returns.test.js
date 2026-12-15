@@ -14,6 +14,8 @@ const root = `projects/${project}/databases/(default)/documents`;
 const base = `http://${process.env.FIRESTORE_EMULATOR_HOST}/v1/${root}`;
 const day = 86400000;
 const now = Date.now();
+// Future bookings always start at 12:00 in São Paulo, even when CI runs at 23:59.
+const noon = (offset) => Math.floor((now - 3 * 3600000) / day) * day + offset * day + 15 * 3600000;
 const time = (offset) => Timestamp.fromMillis(now + offset * day);
 const doc = (path) => db.doc(path);
 const company = 'salon-a';
@@ -147,7 +149,7 @@ test('Retorno Inteligente e reservas com gravações do aplicativo', async (t) =
   });
 
   await t.test('reserva, cancelamento e falta nativos preservam retorno e disponibilidade', async () => {
-    const start = time(5).toMillis();
+    const start = noon(5);
     assert.equal((await reserve('future', 'camila', 'luz', start)).code, 'saved');
     assert.equal(await futureFor('camila'), 'future');
     assert.equal(await futureFor('camila', 'nails'), undefined);
@@ -269,7 +271,7 @@ test('Retorno Inteligente e reservas com gravações do aplicativo', async (t) =
       assert.equal(current.state, 'pending');
       assert.equal(current.nextProcessAt, null);
     }
-    const start = time(35).toMillis();
+    const start = noon(35);
     assert.equal((await reserve('closed-time', 'camila', 'closed', start)).code, 'unavailable');
     const attempts = await Promise.all([
       reserve('race-a', 'camila', 'ana', start), reserve('race-b', 'rival', 'ana', start),

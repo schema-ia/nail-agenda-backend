@@ -59,7 +59,7 @@ service cloud.firestore {
     }
 
     function hasNextPaidPeriod(data) {
-      return data.get('nextPaidFrom', null) is timestamp && data.get('nextPaidUntil', null) is timestamp
+      return data.get('nextPaidPlan', '') in ['pro','equipe'] && data.get('nextPaidFrom', null) is timestamp && data.get('nextPaidUntil', null) is timestamp
         && data.nextPaidFrom <= request.time && request.time < data.nextPaidUntil;
     }
 
@@ -69,9 +69,12 @@ service cloud.firestore {
 
     function paidEntitlement(empresaId) {
       let path = /databases/$(database)/documents/mercadoPagoTestAccess/$(empresaId);
-      return exists(path) && get(path).data.environment == 'test'
+      return exists(path) && get(path).data.get('environment', '') == 'test'
         && (hasNextPaidPeriod(get(path).data)
-          || (get(path).data.paidFrom <= request.time && request.time < get(path).data.paidUntil));
+          || (get(path).data.get('paidPlan','') in ['pro','equipe']
+            && get(path).data.get('paidFrom',null) is timestamp
+            && get(path).data.get('paidUntil',null) is timestamp
+            && get(path).data.paidFrom <= request.time && request.time < get(path).data.paidUntil));
     }
 
     function paidFeature(empresaId) {
@@ -82,7 +85,7 @@ service cloud.firestore {
     function teamPlan(empresaId) {
       let data = get(/databases/$(database)/documents/mercadoPagoTestAccess/$(empresaId)).data;
       return paidEntitlement(empresaId) && (paidPlanAtRequest(data) == 'equipe' ||
-        (paidPlanAtRequest(data) == 'pro' && data.get('courtesyUntil', request.time) > request.time));
+        (paidPlanAtRequest(data) == 'pro' && data.get('courtesyUntil',null) is timestamp && data.courtesyUntil > request.time));
     }
 
     function validBookingProfessional(before, after, empresaId) {
@@ -225,15 +228,8 @@ service cloud.firestore {
 
     match /customer/{id} {
       allow read: if canReadLegacyOrTenant();
-      allow create: if canCreateLegacy()
-        || (matchingTenantOwner(request.resource.data) && canCreateInTenant()
-        && request.resource.data.rowKey == id
-        && nonempty(request.resource.data.name));
-      allow update: if canUpdateInTenant()
-        && matchingTenantOwner(request.resource.data)
-        && request.resource.data.ownerId == resource.data.ownerId
-        && request.resource.data.rowKey == resource.data.rowKey
-        && nonempty(request.resource.data.name);
+      // Both customer entry points share reserveAppointment's phone transaction.
+      allow create, update, delete: if false;
     }
 
     match /service/{id} {

@@ -13,15 +13,15 @@ function accessRef(db, empresaId) {
 function activeCoverage(access, now) {
   if (access?.environment !== 'test') return null;
   const periods = [
-    {plan: access.nextPaidPlan, from: access.nextPaidFrom?.toMillis(), until: access.nextPaidUntil?.toMillis()},
-    {plan: access.paidPlan, from: access.paidFrom?.toMillis(), until: access.paidUntil?.toMillis()},
+    {plan: access.nextPaidPlan, from: access.nextPaidFrom?.toMillis?.(), until: access.nextPaidUntil?.toMillis?.()},
+    {plan: access.paidPlan, from: access.paidFrom?.toMillis?.(), until: access.paidUntil?.toMillis?.()},
   ];
-  return periods.find(period => Object.hasOwn(plans, period.plan) && period.from <= now && now < period.until) ?? null;
+  return periods.find(period => ['pro','equipe'].includes(period.plan) && period.from <= now && now < period.until) ?? null;
 }
 
 function effectivePlan(access, now) {
   const plan = activeCoverage(access, now)?.plan ?? 'gratuito';
-  return plan === 'pro' && access.courtesyUntil?.toMillis() > now ? 'equipe' : plan;
+  return plan === 'pro' && access.courtesyUntil?.toMillis?.() > now ? 'equipe' : plan;
 }
 
 const saoPaulo = new Intl.DateTimeFormat('en-CA', {

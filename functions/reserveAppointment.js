@@ -1,6 +1,7 @@
 const functions = require('firebase-functions/v1');
 const admin = require('firebase-admin');
 const {createHash} = require('node:crypto');
+const {checkedPhone, checkPhone, customerOperation, belongs} = require('./customers');
 const {getFirestore, Timestamp, FieldValue} = require('firebase-admin/firestore');
 
 const {plans, accessRef, effectivePlan, bookingMonth, bookingCount} = require('./commercialPlans');
@@ -60,13 +61,6 @@ function documentId(value) {
     && value !== '.' && value !== '..' && !/^__.*__$/.test(value);
 }
 
-function normalizePhone(value) {
-  if (typeof value !== 'string' || !/^\+?[\d().\s-]+$/.test(value)) return '';
-  const digits = value.replace(/\D/g, '');
-  const national = digits.length > 11 && digits.startsWith('55') ? digits.slice(2) : digits;
-  return /^[1-9][1-9](?:9\d{8}|[2-5]\d{7})$/.test(national) ? '55' + national : '';
-}
-
 function timestamp(milliseconds) {
   if (!Number.isSafeInteger(milliseconds)) {
     throw invalid('Informe datas válidas para o atendimento.');
@@ -83,11 +77,14 @@ exports.reserveAppointment = functions.region('southamerica-east1').https.onCall
   if (!empresaId) {
     throw new functions.https.HttpsError('unauthenticated', 'Entre novamente para salvar.');
   }
+  if (['saveCustomer','findCustomer'].includes(data?.operation)) {
+    return customerOperation(getFirestore(), empresaId, data);
+  }
   const booking = data?.booking ?? {};
   const {rowKey, reschedule, customerId, profissionalId, servicoId, title, total, durationMinutes} = booking;
   const newCustomer = booking.newCustomer;
   const name = typeof newCustomer?.name === 'string' ? newCustomer.name.trim().replace(/\s+/g, ' ') : '';
-  const whatsapp = normalizePhone(newCustomer?.whatsapp);
+  const whatsapp = checkedPhone(newCustomer?.whatsapp);
   const reply = (result) => data?.responseVersion === 2 ? result : (result.message ?? '');
   if (![rowKey, profissionalId, servicoId].every(documentId)
       || (newCustomer == null ? !documentId(customerId) : customerId !== '')
@@ -114,11 +111,10 @@ exports.reserveAppointment = functions.region('southamerica-east1').https.onCall
     .where('empresaId', '==', empresaId).where('rowKey', '==', key).limit(2);
   const conflicts = appointments.where('empresaId', '==', empresaId)
     .where('profissionalId', '==', profissionalId).where('end', '>', start);
-  // A deterministic document gives concurrent requests for the same phone
-  // a shared transaction read even when they reserve different professionals.
+  // Key retries by reservation, not by phone: a phone can later be released by an edit.
   const newCustomerId = newCustomer == null ? null : 'customer_' + createHash('sha256')
-    .update(JSON.stringify([empresaId, whatsapp || rowKey])).digest('hex');
-  const newCustomerRef = newCustomerId == null ? null : customers.doc(newCustomerId);
+    .update(JSON.stringify([empresaId, rowKey, whatsapp])).digest('hex');
+  const newCustomerRef = newCustomerId ? customers.doc(newCustomerId) : null;
 
   try {
     return await db.runTransaction(async (transaction) => {
@@ -207,31 +203,18 @@ exports.reserveAppointment = functions.region('southamerica-east1').https.onCall
       let bookingCustomerId = customerId;
       let customerName;
       if (newCustomerRef) {
-        const phoneDocument = await transaction.get(newCustomerRef);
-        const existingCustomers = whatsapp
-          ? await transaction.get(customers.where('empresaId', '==', empresaId)) : null;
-        const match = existingCustomers?.docs.find((entry) => normalizePhone(entry.get('whatsapp')) === whatsapp);
-        if (match) {
-          return reply({
-            code: 'duplicate',
-            message: 'Já existe uma cliente com este WhatsApp no salão.',
-            customerId: match.get('rowKey') || match.id,
-            customerName: match.get('name'),
-            whatsapp: match.get('whatsapp'),
-          });
-        }
-        if (phoneDocument.exists) {
-          throw new functions.https.HttpsError('failed-precondition',
-            'Não foi possível cadastrar este WhatsApp. Confira a ficha da cliente.');
-        }
-        bookingCustomerId = newCustomerId;
+        if ((await transaction.get(newCustomerRef)).exists) throw invalid('Confira a ficha da cliente.');
+        const check = await checkPhone(transaction, salon, whatsapp);
+        if (check.duplicate) return reply(check.duplicate);
+        if (check.lock) transaction.set(check.lock, {customerId: newCustomerRef.id});
+        bookingCustomerId = newCustomerRef.id;
         customerName = name;
       } else {
         const existingCustomers = await transaction.get(sameSalon('customer', customerId));
-        if (existingCustomers.size !== 1) {
-          throw invalid('Selecione uma cliente deste salão.');
-        }
-        customerName = existingCustomers.docs[0].get('name');
+        const record = existingCustomers.empty ? await transaction.get(customers.doc(customerId)) : existingCustomers.docs[0];
+        if (existingCustomers.size > 1 || !belongs(record, empresaId) ||
+            (record.get('rowKey') || record.id) !== customerId) throw invalid('Selecione uma cliente deste salão.');
+        customerName = record.get('name');
       }
       const serviceName = services.docs[0].get('name');
       const changes = {
@@ -241,7 +224,7 @@ exports.reserveAppointment = functions.region('southamerica-east1').https.onCall
         serviceSnapshot: before?.servicoId === servicoId ? (before.serviceSnapshot || serviceName) : serviceName,
       };
       if (newCustomerRef) {
-        transaction.create(newCustomerRef, {rowKey: newCustomerId, empresaId, ownerId: empresaId, name, whatsapp});
+        transaction.create(newCustomerRef, {rowKey: newCustomerRef.id, empresaId, ownerId: empresaId, name, whatsapp});
       }
       for (const lock of locks) transaction.set(lock, {updatedAt: FieldValue.serverTimestamp()});
       if (monthlyLock) transaction.set(monthlyLock, {updatedAt: FieldValue.serverTimestamp()});
