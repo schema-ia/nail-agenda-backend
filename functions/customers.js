@@ -91,4 +91,4 @@ async function customerOperation(db, uid, data) {
   });
 }
 
-module.exports = {checkedPhone, checkPhone, customerOperation, belongs, normalizePhone};
+module.exports = {phoneRef, checkedPhone, checkPhone, customerOperation, belongs, normalizePhone};
