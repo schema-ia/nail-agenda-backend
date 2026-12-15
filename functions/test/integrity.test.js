@@ -117,8 +117,22 @@ test('operações do salão',async t=>{
   await commit([write('customer/int-bypass',{name:'Teste',rowKey:'int-bypass',empresaId:company,ownerId:company,whatsapp:canonical},null)],403);
   const legacy={name:'Teste Antigo',empresaId:company,rowKey:'int-old',whatsapp:'(11) 90000-0109'};
   await doc('customer/int-old').set(legacy);
-  assert.equal((await form('int-copy','+55 11 90000-0109')).customerId,'int-old');
+  const {review}=require('../../tools/phone-index');
+  const audit=await review(db);
+  assert.equal(audit.blocked,false);
+  assert.equal(audit.stats.normalize,1);
+  assert.equal(audit.writes,0);
   assert.deepEqual((await doc('customer/int-old').get()).data(),legacy);
+  await assert.rejects(review(db,'outdated'));
+  await doc('customer/int-conflict').set({...legacy,whatsapp:'5511900000109'});
+  assert.equal((await review(db)).stats.duplicateGroups,1);
+  await assert.rejects(review(db,audit.revision));
+  await doc('customer/int-conflict').delete();
+  const done=await review(db,audit.revision);
+  assert.equal(done.writes,2);
+  assert.equal((await review(db,audit.revision)).writes,0);
+  assert.equal((await form('int-copy','+55 11 90000-0109')).customerId,'int-old');
+  assert.deepEqual((await doc('customer/int-old').get()).data(),{...legacy,whatsapp:'5511900000109'});
  });
  await t.test('reserva e edição concorrentes compartilham o telefone',async()=>{
   const attempts=await Promise.all([form('int-third','11900000104',true),

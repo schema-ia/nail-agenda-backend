@@ -1,5 +1,5 @@
 const {createHash} = require('node:crypto');
-const {Timestamp, Filter} = require('firebase-admin/firestore');
+const {Timestamp} = require('firebase-admin/firestore');
 const {HttpsError} = require('firebase-functions/v1').https;
 
 function normalizePhone(value) {
@@ -29,7 +29,7 @@ function result(doc) {
 }
 
 // A single read/write key serializes form saves, edits and reservations.
-// No backfill: existing formatted numbers are checked on an index miss.
+// Enable only after a verified backfill and closing all direct writes.
 function phoneRef(salon, phone) {
   return salon.collection('bookingLocks').doc('phone_' + createHash('sha256')
     .update(JSON.stringify([salon.id, phone])).digest('hex'));
@@ -39,18 +39,17 @@ async function checkPhone(tx, salon, phone, exclude = '') {
   if (!phone) return {};
   const lock = phoneRef(salon, phone);
   const customers = salon.firestore.collection('customer');
-  const linked = (await tx.get(lock)).get('customerId');
-  if (linked && linked !== exclude) {
+  const snapshot = await tx.get(lock);
+  if (!snapshot.exists) return {lock};
+  const linked = snapshot.get('customerId');
+  if (linked === exclude && exclude) return {};
+  if (typeof linked === 'string' && linked && !linked.includes('/')) {
     const known = await tx.get(customers.doc(linked));
     if (belongs(known, salon.id) && normalizePhone(known.get('whatsapp')) === phone) {
       return {duplicate: result(known)};
     }
   }
-  const scope = Filter.or(Filter.where('empresaId', '==', salon.id), Filter.where('ownerId', '==', salon.id));
-  const legacy = await tx.get(customers.where(scope).select('empresaId','ownerId','whatsapp','name','rowKey'));
-  const match = legacy.docs.find(doc => doc.id !== exclude && belongs(doc, salon.id) &&
-      normalizePhone(doc.get('whatsapp')) === phone);
-  return match ? {duplicate: result(match)} : {lock};
+  throw new HttpsError('failed-precondition','Vínculo de WhatsApp inconsistente. Solicite uma revisão.');
 }
 
 async function customerOperation(db, uid, data) {
